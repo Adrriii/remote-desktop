@@ -22,6 +22,12 @@ mod pipewire;
 mod portal;
 #[cfg(target_os = "linux")]
 mod wayland;
+#[cfg(target_os = "linux")]
+mod x;
+#[cfg(target_os = "linux")]
+mod x11;
+#[cfg(target_os = "linux")]
+mod xhost;
 
 #[cfg(windows)]
 mod capture;
@@ -58,7 +64,7 @@ fn run(args: &[&str]) -> Result<()> {
             start_background()?;
             // The desktop asks here, while somebody is in front of it, whether this computer may be opened.
             #[cfg(target_os = "linux")]
-            if portal::standing() == "ask" {
+            if linux::standing() == "ask" {
                 return linux::allow();
             }
             Ok(())

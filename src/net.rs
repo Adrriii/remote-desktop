@@ -387,12 +387,15 @@ pub fn finish_pairing(mut s: TcpStream, pin: &str) -> Result<Peer> {
     let key = state.finish(&read_block(&mut s)?).map_err(|e| anyhow!("{e}"))?;
     let key: Key = key.try_into().map_err(|_| anyhow!("bad key length"))?;
     let c = noise(&mut s, true, &key, &prologue(PAIR, &id)).map_err(|_| anyhow!("wrong PIN"))?;
-    let (mut tx, mut rx) = channel(s, c)?;
+    let (mut tx, mut rx) = channel(s.try_clone()?, c)?;
     let (_, m) = rx.recv()?;
     ensure!(m.len() >= 48, "bad pairing answer");
     let peer = Peer { id: m[..16].try_into()?, key: m[16..48].try_into()?, addr: addr.to_string(), name: clean_name(&m[48..]) };
     save_peer(peer.clone())?;
     tx.send(both::PING, &[])?;
+    // The other side hangs up once it has saved this too. Connecting earlier would ask for a PIN again.
+    s.set_read_timeout(Some(Duration::from_secs(4)))?;
+    while rx.recv().is_ok() {}
     Ok(peer)
 }
 

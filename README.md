@@ -34,10 +34,12 @@ then all show up on that page; click one to open it. The first time, type the PI
 | | To open others | To be opened |
 | --- | --- | --- |
 | Windows 10 or 11, 64-bit | yes | yes |
-| Linux, 64-bit | with a Wayland desktop | with GNOME or KDE Plasma |
+| Linux on X11, 64-bit | yes | yes |
+| Linux on Wayland, 64-bit | yes | with GNOME or KDE Plasma |
 
-Tested on Windows 10, GNOME 46 and Sway. Being opened on KDE Plasma uses the same interface as on GNOME
-but has not been tried yet.
+Nobody has to know which of the two a Linux desktop uses; the program finds out. Tested on Windows 10, on
+GNOME 46, Xfce and Openbox with X11, and on GNOME 46 and Sway with Wayland. Being opened on KDE Plasma with
+Wayland uses the same interface as on GNOME but has not been tried yet.
 
 The computers have to be on the same network, or both on Tailscale (use "Connect with its address").
 
@@ -47,8 +49,9 @@ The computers have to be on the same network, or both on Tailscale (use "Connect
   Ctrl+Alt+Del.
 - Wake a computer that sleeps.
 - Reach a computer from another network without Tailscale.
-- On Linux, somebody has to allow it on that computer's own screen, once. In GNOME, turn on "Allow Remote
+- On Wayland, somebody has to allow it on that computer's own screen, once. In GNOME, turn on "Allow Remote
   Interaction", choose the screens, then Share. While it is open, GNOME shows its own small sharing icon.
+  X11 has neither.
 - Two devices watching one computer at once, folders, and pictures on the clipboard.
 
 ## How it is protected

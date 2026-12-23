@@ -116,7 +116,7 @@ function overview() {
   const mine = data.viewer ? [`${viewer?.name || 'A device'} is connected`, !old && ['Disconnect', '/disconnect']]
     : { ask: ['Has to be allowed once before other devices can open it', ['Allow', '/share']],
       asks: ['Ready. Its desktop asks for permission each time it is opened'],
-      no: ['Other devices cannot open it: its desktop does not support that. GNOME and KDE Plasma do'] }[data.sharing] || ['Ready to be opened from your other devices'];
+      no: ['Other devices cannot open it: its desktop does not support that. On Wayland, GNOME and KDE Plasma do'] }[data.sharing] || ['Ready to be opened from your other devices'];
   return [
     !(old && data.host) && h('section', {}, h('h2', {}, 'Remote devices'),
       list.length ? h('ul', { class: 'devices' }, list)

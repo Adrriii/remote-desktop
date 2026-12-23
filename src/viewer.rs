@@ -1,15 +1,15 @@
 //! The window that shows another computer and passes on input: everything that is the same on both
-//! systems. `desk` is the window itself, on Wayland or on Windows.
+//! systems. The window itself is a `Window`: on Wayland, on X11 or on Windows.
 //!
 //! Bottom to top: background (gets all input), picture, the other computer's pointer, then the
 //! sheets of the interface.
 use crate::client::{Client, notify};
-use crate::codec::Rect;
+use crate::codec::{Frame, Rect};
 use crate::net::{self, to_host};
 use crate::stream::ALL;
 use crate::ui::{self, Action, Area, Hits, Options, Paint, Stage, Strip, area};
 #[cfg(target_os = "linux")]
-use crate::wayland as desk;
+use crate::linux as desk;
 #[cfg(windows)]
 use crate::win as desk;
 use anyhow::Result;
@@ -137,13 +137,54 @@ pub enum Do {
 /// How a desktop answers when the mouse should go free.
 pub enum Lock {
     Unsupported,
+    /// Not right now; it is asked again.
+    Later,
     Asked,
     Done,
 }
 
-pub struct App {
+/// What each kind of desktop does in its own way. Sizes and places are in logical units.
+pub trait Window {
+    /// Things were moved; shows them together.
+    fn commit(&mut self);
+    /// Everything for now has been said.
+    fn finish(&mut self) -> Result<()>;
+    fn size(&mut self, window: (i32, i32), scale: u32) -> Result<()>;
+    fn picture(&mut self, w: usize, h: usize) -> Result<()>;
+    fn place_picture(&mut self, shown: (i32, i32, i32, i32));
+    fn present(&mut self, f: &Frame, damage: &[Rect], crop: (usize, usize, usize, usize), shown: (i32, i32, i32, i32)) -> bool;
+    fn draw_sheet(&mut self, i: usize, place: Area, moved: bool, p: Paint) -> Result<()>;
+    fn clear_sheet(&mut self, i: usize);
+    fn draw_ghost(&mut self, i: Image);
+    fn move_ghost(&mut self, x: i32, y: i32);
+    fn hide_ghost(&mut self);
+    fn set_cursor(&mut self, want: Cursor, image: Option<Image>, scale: u32);
+    fn lock(&mut self) -> Lock;
+    fn unlock(&mut self);
+    fn window(&mut self, what: Do);
+    fn grab_keys(&mut self, on: bool);
+    fn copy(&mut self, text: String);
+}
+
+/// Makes a type with these methods a `Window`.
+macro_rules! is_window {
+    ($t:ty) => {
+        crate::viewer::is_window!($t, commit() finish()->anyhow::Result<()> size(a: (i32, i32), b: u32)->anyhow::Result<()> picture(a: usize, b: usize)->anyhow::Result<()>
+            place_picture(a: (i32, i32, i32, i32)) present(a: &crate::codec::Frame, b: &[crate::codec::Rect], c: (usize, usize, usize, usize), d: (i32, i32, i32, i32))->bool
+            draw_sheet(a: usize, b: crate::ui::Area, c: bool, d: crate::ui::Paint)->anyhow::Result<()> clear_sheet(a: usize) draw_ghost(a: crate::viewer::Image) move_ghost(a: i32, b: i32) hide_ghost()
+            set_cursor(a: crate::viewer::Cursor, b: Option<crate::viewer::Image>, c: u32) lock()->crate::viewer::Lock unlock() window(a: crate::viewer::Do) grab_keys(a: bool) copy(a: String));
+    };
+    ($t:ty, $($name:ident($($arg:ident: $kind:ty),*) $(-> $out:ty)?)*) => {
+        impl crate::viewer::Window for $t {
+            $(fn $name(&mut self, $($arg: $kind),*) $(-> $out)? { <$t>::$name(self, $($arg),*) })*
+        }
+    };
+}
+pub(crate) use is_window;
+
+pub struct App<D> {
     pub client: Arc<Client>,
-    pub desk: desk::Desk,
+    pub desk: D,
     /// The free mouse is asked for: movements go to the other computer, the pointer here stays put.
     pub lock_on: bool,
     /// The desktop has confirmed it. Until then, and whenever it takes it back, positions count.
@@ -264,6 +305,24 @@ pub fn merge(rects: &[Rect]) -> Vec<Rect> {
     out
 }
 
+/// Resizes smoothly, and separates the colours from the opacity again as Windows wants them.
+pub fn scaled(i: &Image, w: usize, h: usize) -> Vec<u32> {
+    let at = |x: usize, y: usize, s: u32| (i.px[y.min(i.h - 1) * i.w + x.min(i.w - 1)] >> s & 255) as f32;
+    let mut out = Vec::with_capacity(w * h);
+    for y in 0..h {
+        for x in 0..w {
+            let place = |v: usize, to: usize, from: usize| ((v as f32 + 0.5) * from as f32 / to as f32 - 0.5).max(0.0);
+            let (fx, fy) = (place(x, w, i.w), place(y, h, i.h));
+            let (x0, y0, tx, ty) = (fx as usize, fy as usize, fx.fract(), fy.fract());
+            let c = |s: u32| (at(x0, y0, s) * (1.0 - tx) + at(x0 + 1, y0, s) * tx) * (1.0 - ty) + (at(x0, y0 + 1, s) * (1.0 - tx) + at(x0 + 1, y0 + 1, s) * tx) * ty;
+            let a = c(24);
+            let part = |s: u32| if a < 0.5 { 0 } else { ((c(s) * 255.0 / a).round() as u32).min(255) << s };
+            out.push((a.round() as u32) << 24 | part(16) | part(8) | part(0));
+        }
+    }
+    out
+}
+
 /// Digits by position, so they work without Shift on any layout; then the keypad.
 fn digit(k: u32) -> Option<char> {
     let d = match k {
@@ -277,8 +336,8 @@ fn digit(k: u32) -> Option<char> {
     char::from_digit(d, 10)
 }
 
-impl App {
-    pub fn new(client: Arc<Client>, desk: desk::Desk, prefs: Prefs) -> Self {
+impl<D: Window> App<D> {
+    pub fn new(client: Arc<Client>, desk: D, prefs: Prefs) -> Self {
         client.audio.store(prefs.sound, Relaxed);
         let now = Instant::now();
         App {
@@ -763,6 +822,7 @@ impl App {
                     self.prefs.free_mouse = false;
                     self.say("This desktop does not support the free mouse", 4);
                 }
+                Lock::Later => {}
                 Lock::Asked => (self.lock_on, self.lock_asked) = (true, Some(Instant::now())),
                 Lock::Done => {
                     self.lock_on = true;

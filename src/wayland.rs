@@ -1,9 +1,9 @@
-//! The viewer's window on Linux. Speaks Wayland directly, so that it needs no libraries.
+//! The viewer's window on Wayland desktops. Speaks Wayland directly, so that it needs no libraries.
 use crate::client::Client;
 use crate::codec::{Frame, Rect};
 use crate::net::{self, both, to_host};
 use crate::ui::{self, Area, Paint};
-use crate::viewer::{App, Cursor, Do, Edge, Image, Lock, NAME, Prefs, merge};
+use crate::viewer::{self, Cursor, Do, Edge, Image, Lock, NAME, Prefs, merge};
 use anyhow::{Context, Result};
 use rustix::event::{EventfdFlags, PollFd, PollFlags, Timespec, eventfd, poll};
 use rustix::mm::{MapFlags, ProtFlags, mmap, munmap};
@@ -109,7 +109,7 @@ struct Layer {
     place: WlSubsurface,
 }
 
-
+type App = viewer::App<Desk>;
 type Offer = (WlDataOffer, Vec<String>);
 
 pub struct Desk {
@@ -146,12 +146,7 @@ pub struct Desk {
     source: Option<(WlDataSource, String)>,
 }
 
-/// Desktops do not let a program raise its own window.
-pub fn raise(_: &str) {}
-
-pub fn choose_files(title: &str) -> Option<Vec<String>> {
-    crate::linux::choose_files(title)
-}
+viewer::is_window!(Desk);
 
 pub fn show(target: Option<net::Id>, address: Option<String>, _: &str) -> Result<()> {
     let bell = Arc::new(eventfd(0, EventfdFlags::NONBLOCK | EventfdFlags::CLOEXEC)?);
@@ -161,7 +156,7 @@ pub fn show(target: Option<net::Id>, address: Option<String>, _: &str) -> Result
     }));
     let prefs = Prefs::load();
 
-    let conn = Connection::connect_to_env().context("It needs a Wayland session; choose one on the login screen.")?;
+    let conn = Connection::connect_to_env().context("No desktop was found to open a window on.")?;
     let (globals, mut queue) = registry_queue_init::<App>(&conn)?;
     let qh = queue.handle();
     let compositor: WlCompositor = globals.bind(&qh, 4..=5, ())?;
@@ -286,7 +281,7 @@ fn would_block(r: std::result::Result<(), wayland_client::backend::WaylandError>
 }
 
 /// Local paths in a dropped `text/uri-list`.
-fn dropped_paths(list: &str) -> Vec<PathBuf> {
+pub fn dropped_paths(list: &str) -> Vec<PathBuf> {
     let decode = |s: &str| {
         let (b, mut out, mut i) = (s.as_bytes(), Vec::new(), 0);
         while i < b.len() {

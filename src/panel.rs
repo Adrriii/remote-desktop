@@ -71,8 +71,11 @@ struct Window {
 /// Shows a panel until a button is pressed, it is closed, or its time is over.
 pub fn open(panel: Panel, act: impl Fn(Action) + Send + 'static) -> Result<Handle> {
     let bell = Arc::new(eventfd(0, EventfdFlags::NONBLOCK | EventfdFlags::CLOEXEC)?);
-    let conn = Connection::connect_to_env().context("no Wayland session")?;
     let h = Handle(bell.clone());
+    if crate::linux::on_x11() {
+        return crate::x11::open_panel(panel, Box::new(act), bell).map(|_| h);
+    }
+    let conn = Connection::connect_to_env().context("no desktop to open a window on")?;
     std::thread::spawn(move || {
         if let Err(e) = show(&conn, panel, Box::new(act), &bell) {
             crate::net::log(&format!("window: {e:#}"));

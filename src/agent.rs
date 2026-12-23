@@ -29,7 +29,7 @@ fn json(s: &str) -> String {
 /// first, "asks" when that is needed every time, or "no".
 fn sharing() -> &'static str {
     #[cfg(target_os = "linux")]
-    return crate::portal::standing();
+    return crate::linux::standing();
     #[cfg(windows)]
     "ready"
 }

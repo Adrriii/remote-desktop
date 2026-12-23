@@ -1,10 +1,10 @@
-//! What the engine needs from a Linux computer: screens and input through the desktop's portal, sound
-//! through its own tools, and the PIN window.
+//! What the engine needs from a Linux computer. On Wayland, screens and input come through the
+//! desktop's portal; on X11 see `xhost`. Sound comes through the system's own tools.
 use crate::net::{self, Door, PinDialog, both, log, to_viewer};
 use crate::pipewire::{Stream, Watch};
 use crate::stream::{self, Input, Machine, Screen, Session, Source};
 use crate::ui::{Action, Panel};
-use crate::{agent, panel, portal};
+use crate::{agent, panel, portal, wayland, x, x11, xhost};
 use anyhow::{Context, Result, bail};
 use std::collections::HashSet;
 use std::io::Read;
@@ -14,18 +14,51 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+/// Whether this desktop runs on X11 and not on Wayland.
+pub fn on_x11() -> bool {
+    static YES: AtomicBool = AtomicBool::new(false);
+    if !YES.load(Relaxed) && wayland_client::Connection::connect_to_env().is_err() && x::is_session() {
+        YES.store(true, Relaxed);
+    }
+    YES.load(Relaxed)
+}
+
+/// Opens the viewer's window; what follows is the same on both.
+pub fn show(target: Option<net::Id>, address: Option<String>, name: &str) -> Result<()> {
+    if on_x11() { x11::show(target, address, name) } else { wayland::show(target, address, name) }
+}
+
+/// Wayland desktops do not let a program raise its own window.
+pub fn raise(name: &str) {
+    if on_x11() {
+        x11::raise(name);
+    }
+}
+
+/// Whether other devices can open this computer: see `agent::sharing`.
+pub fn standing() -> &'static str {
+    if on_x11() { "ready" } else { portal::standing() }
+}
+
 /// The app in the background: the page's link to this computer, and the door for other devices.
 pub fn run() -> Result<()> {
     std::fs::create_dir_all(net::data_dir())?;
     std::thread::spawn(|| {
-        if !portal::possible() {
-            return log("this desktop cannot be controlled from other devices");
-        }
+        let machine: Arc<dyn Machine> = if on_x11() {
+            match xhost::Pc::new() {
+                Ok(p) => Arc::new(p),
+                Err(e) => return log(&format!("this desktop cannot be opened from other devices: {e:#}")),
+            }
+        } else if portal::possible() {
+            Arc::new(Pc::default())
+        } else {
+            return log("this desktop cannot be opened from other devices");
+        };
         match TcpListener::bind((net::listen_on(), net::host_port())) {
             Ok(l) => {
                 log("started");
                 std::thread::spawn(|| net::answer_discovery().inspect_err(|e| log(&format!("discovery: {e:#}"))));
-                let _ = stream::serve(l, Door::new(Box::new(Dialog::default())), Arc::new(Pc::default()));
+                let _ = stream::serve(l, Door::new(Box::new(Dialog::default())), machine);
             }
             Err(e) => log(&format!("port {}: {e}", net::host_port())),
         }
@@ -82,7 +115,7 @@ impl PinDialog for Dialog {
         let refused = self.refused.clone();
         match panel::open(Panel::Pin(name.into(), from.to_string(), pin.into(), 1.0), move |a| refused.store(a == Action::Close, Relaxed)) {
             Ok(h) => *self.open.lock().unwrap() = Some(h),
-            // An X11 session: a notification does it too.
+            // A notification does it too.
             Err(_) => crate::client::notify(&format!("{name} wants to control this computer. PIN: {} {}", &pin[..3], &pin[3..])),
         }
     }
@@ -334,20 +367,7 @@ impl Machine for Pc {
         }
     }
     fn sound(&self, s: &Session) {
-        // Runs as long as the session does, so it also keeps the computer and its screens on.
-        let _awake = portal::stay_awake();
-        while s.live() {
-            if s.audio.load(Relaxed) {
-                if let Err(e) = sound(s) {
-                    log(&format!("sound: {e:#}"));
-                    s.out.urgent(to_viewer::NOTE, e.to_string().into_bytes());
-                    while s.live() && s.audio.load(Relaxed) {
-                        std::thread::sleep(Duration::from_millis(100));
-                    }
-                }
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        }
+        sound_while(s);
     }
     fn log(&self, text: &str) {
         log(text);
@@ -362,8 +382,30 @@ impl Machine for Pc {
         }
     }
     fn received(&self, file: &std::path::Path) {
-        log(&format!("received {}", file.display()));
-        crate::client::notify(&format!("{} is in your Downloads.", file.file_name().unwrap_or_default().to_string_lossy()));
+        received(file);
+    }
+}
+
+pub fn received(file: &std::path::Path) {
+    log(&format!("received {}", file.display()));
+    crate::client::notify(&format!("{} is in your Downloads.", file.file_name().unwrap_or_default().to_string_lossy()));
+}
+
+/// Sends sound whenever the viewer wants it, for as long as the session lives.
+pub fn sound_while(s: &Session) {
+    // Runs as long as the session does, so it also keeps the computer and its screens on.
+    let _awake = portal::stay_awake();
+    while s.live() {
+        if s.audio.load(Relaxed) {
+            if let Err(e) = sound(s) {
+                log(&format!("sound: {e:#}"));
+                s.out.urgent(to_viewer::NOTE, e.to_string().into_bytes());
+                while s.live() && s.audio.load(Relaxed) {
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(50));
     }
 }
 

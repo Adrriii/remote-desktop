@@ -4,7 +4,7 @@ use crate::codec::{Frame, Rect};
 use crate::host::{self, scancode};
 use crate::net::{self, both, to_host};
 use crate::ui::{self, Area, Paint};
-use crate::viewer::{App, Cursor, Do, Edge, Image, Lock, NAME, Prefs};
+use crate::viewer::{self, Cursor, Do, Edge, Image, Lock, NAME, Prefs, scaled};
 use crate::window::app_icon;
 use anyhow::{Context, Result};
 use std::cell::RefCell;
@@ -36,6 +36,7 @@ const MSG_NEWS: u32 = WM_APP + 1;
 const MSG_KEYS: u32 = WM_APP + 2;
 const STYLE: WINDOW_STYLE = WINDOW_STYLE(WS_OVERLAPPEDWINDOW.0 | WS_CLIPCHILDREN.0);
 
+type App = viewer::App<Desk>;
 type Place = (i32, i32, i32, i32);
 
 struct Sheet {
@@ -409,6 +410,8 @@ fn bitmap(t: &ID2D1HwndRenderTarget, w: usize, h: usize, px: Option<&[u32]>, see
     Ok(unsafe { t.CreateBitmap(D2D_SIZE_U { width: w as u32, height: h as u32 }, px.map(|p| p.as_ptr().cast()), w as u32 * 4, &p)? })
 }
 
+viewer::is_window!(Desk);
+
 impl Desk {
     /// The window's own surface. It goes away with the graphics driver, so it is made on demand.
     fn target(&mut self) -> Result<ID2D1HwndRenderTarget> {
@@ -649,24 +652,6 @@ fn make_cursor(i: &Image, (w, h): (i32, i32), k: f64) -> Option<HICON> {
         let _ = DeleteObject(mask.into());
         c.ok()
     }
-}
-
-/// Resizes smoothly, and separates the colours from the opacity again as Windows wants them.
-fn scaled(i: &Image, w: usize, h: usize) -> Vec<u32> {
-    let at = |x: usize, y: usize, s: u32| (i.px[y.min(i.h - 1) * i.w + x.min(i.w - 1)] >> s & 255) as f32;
-    let mut out = Vec::with_capacity(w * h);
-    for y in 0..h {
-        for x in 0..w {
-            let place = |v: usize, to: usize, from: usize| ((v as f32 + 0.5) * from as f32 / to as f32 - 0.5).max(0.0);
-            let (fx, fy) = (place(x, w, i.w), place(y, h, i.h));
-            let (x0, y0, tx, ty) = (fx as usize, fy as usize, fx.fract(), fy.fract());
-            let c = |s: u32| (at(x0, y0, s) * (1.0 - tx) + at(x0 + 1, y0, s) * tx) * (1.0 - ty) + (at(x0, y0 + 1, s) * (1.0 - tx) + at(x0 + 1, y0 + 1, s) * tx) * ty;
-            let a = c(24);
-            let part = |s: u32| if a < 0.5 { 0 } else { ((c(s) * 255.0 / a).round() as u32).min(255) << s };
-            out.push((a.round() as u32) << 24 | part(16) | part(8) | part(0));
-        }
-    }
-    out
 }
 
 // ---------------------------------------------------------------- keys
