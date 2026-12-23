@@ -1,0 +1,676 @@
+//! Encrypted link between the two machines, PIN pairing, discovery and file transfer.
+//!
+//! Pairing: SPAKE2 turns the 6-digit PIN into a strong key without exposing it to guessing by
+//! an eavesdropper; the host then hands over a random 256-bit key. Every later connection is
+//! Noise NNpsk0 with that key, so both sides are authenticated and each session has fresh keys.
+use anyhow::{Context, Result, anyhow, bail, ensure};
+use snow::{Builder, StatelessTransportState};
+use spake2::{Ed25519Group, Identity, Password, Spake2};
+use std::collections::VecDeque;
+use std::fs;
+use std::io::{Read, Write};
+use std::net::{IpAddr, SocketAddr, TcpStream, UdpSocket};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
+
+pub const PORT: u16 = 47820;
+const MAGIC: &[u8; 4] = b"SS01";
+const NOISE: &str = "Noise_NNpsk0_25519_AESGCM_BLAKE2s";
+const ASK: &[u8] = b"SIDESCREEN?1";
+const ANSWER: &[u8] = b"SIDESCREEN!1";
+const RECORD: usize = 65535 - 16;
+const MAX_MESSAGE: usize = 64 << 20;
+
+pub type Id = [u8; 16];
+pub type Key = [u8; 32];
+
+/// Message kinds, host to viewer.
+pub mod to_viewer {
+    pub const HELLO: u8 = 1; // width u16, height u16, screen index u8, screen count u8
+    pub const STATUS: u8 = 2; // text shown instead of the picture
+    pub const TILES: u8 = 3; // one codec group
+    pub const FRAME: u8 = 4; // frame id u32: everything before it belongs together
+    pub const CHECK: u8 = 5; // u64 hash the viewer's picture must have
+    pub const POINTER: u8 = 6; // visible u8, x i32, y i32
+    pub const SHAPE: u8 = 7; // w, h, hot x, hot y as u16, then 0xAARRGGBB pixels
+    pub const AUDIO: u8 = 8; // 48 kHz stereo s16le
+    pub const STATS: u8 = 9; // text
+    pub const TAKEN: u8 = 10; // another device now shows the screen
+}
+/// Message kinds, viewer to host.
+pub mod to_host {
+    pub const ACK: u8 = 33; // frame id u32
+    pub const REFRESH: u8 = 34;
+    pub const MOVE: u8 = 35; // x u16, y u16 in screen pixels
+    pub const BUTTON: u8 = 36; // 0 left, 1 right, 2 middle, 3 back, 4 forward; down u8
+    pub const WHEEL: u8 = 37; // horizontal i16, vertical i16 in 1/120 notches
+    pub const KEY: u8 = 38; // evdev code u16, down u8
+    pub const RELEASE: u8 = 39; // let go of all keys and buttons
+    pub const SCREEN: u8 = 40; // show the next screen
+    pub const AUDIO: u8 = 41; // on u8
+}
+/// Both ways.
+pub mod both {
+    pub const PING: u8 = 64;
+    pub const CLIPBOARD: u8 = 65; // utf-8, \n line ends
+    pub const FILE_BEGIN: u8 = 66; // size u64, name
+    pub const FILE_DATA: u8 = 67;
+    pub const FILE_END: u8 = 68;
+}
+
+// ---------------------------------------------------------------- saved identity and pairings
+
+pub fn home() -> PathBuf {
+    let var = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+    PathBuf::from(std::env::var_os(var).unwrap_or_else(|| ".".into()))
+}
+
+pub fn data_dir() -> PathBuf {
+    std::env::var_os("SIDESCREEN_DIR").map(PathBuf::from).unwrap_or_else(|| if cfg!(windows) { home().join(".sidescreen") } else { home().join(".config/sidescreen") })
+}
+
+pub fn hex(b: &[u8]) -> String {
+    b.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn unhex<const N: usize>(s: &str) -> Option<[u8; N]> {
+    let mut o = [0; N];
+    if s.len() != N * 2 || !s.is_ascii() {
+        return None;
+    }
+    for (i, b) in o.iter_mut().enumerate() {
+        *b = u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).ok()?;
+    }
+    Some(o)
+}
+
+fn write_private(path: &Path, text: &str) -> Result<()> {
+    fs::create_dir_all(path.parent().context("no folder")?)?;
+    let tmp = path.with_extension("tmp");
+    let mut o = fs::OpenOptions::new();
+    o.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+    o.open(&tmp)?.write_all(text.as_bytes())?;
+    fs::rename(tmp, path)?;
+    Ok(())
+}
+
+pub fn my_id() -> Result<Id> {
+    let path = data_dir().join("id");
+    if let Some(id) = fs::read_to_string(&path).ok().and_then(|s| unhex(s.trim())) {
+        return Ok(id);
+    }
+    let id: Id = rand::random();
+    write_private(&path, &hex(&id))?;
+    Ok(id)
+}
+
+pub fn my_name() -> String {
+    std::env::var("COMPUTERNAME")
+        .ok()
+        .or_else(|| fs::read_to_string("/proc/sys/kernel/hostname").ok())
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "computer".into())
+}
+
+#[derive(Clone)]
+pub struct Peer {
+    pub id: Id,
+    pub key: Key,
+    pub addr: String,
+    pub name: String,
+}
+
+pub fn peers() -> Vec<Peer> {
+    let text = fs::read_to_string(data_dir().join("peers")).unwrap_or_default();
+    text.lines()
+        .filter_map(|l| {
+            let mut p = l.splitn(4, ' ');
+            Some(Peer { id: unhex(p.next()?)?, key: unhex(p.next()?)?, addr: p.next()?.into(), name: p.next()?.into() })
+        })
+        .collect()
+}
+
+pub fn save_peer(peer: Peer) -> Result<()> {
+    let mut all = peers();
+    all.retain(|p| p.id != peer.id);
+    all.insert(0, peer);
+    let text: String = all.iter().map(|p| format!("{} {} {} {}\n", hex(&p.id), hex(&p.key), p.addr, p.name)).collect();
+    write_private(&data_dir().join("peers"), &text)
+}
+
+/// Names come from the other machine and end up in dialogs and files.
+fn clean_name(b: &[u8]) -> String {
+    let s: String = String::from_utf8_lossy(b).chars().filter(|c| !c.is_control()).take(40).collect();
+    if s.trim().is_empty() { "unnamed".into() } else { s }
+}
+
+// ---------------------------------------------------------------- encrypted channel
+
+pub struct Tx {
+    s: TcpStream,
+    crypto: Arc<StatelessTransportState>,
+    nonce: u64,
+    buf: Vec<u8>,
+}
+
+pub struct Rx {
+    s: TcpStream,
+    crypto: Arc<StatelessTransportState>,
+    nonce: u64,
+    plain: Vec<u8>,
+    at: usize,
+}
+
+impl Tx {
+    pub fn send(&mut self, kind: u8, body: &[u8]) -> Result<()> {
+        let mut head = [kind, 0, 0, 0, 0];
+        head[1..].copy_from_slice(&(body.len() as u32).to_le_bytes());
+        self.buf.clear();
+        let first = body.len().min(RECORD - 5);
+        let mut plain = Vec::with_capacity(first + 5);
+        plain.extend_from_slice(&head);
+        plain.extend_from_slice(&body[..first]);
+        self.record(&plain)?;
+        for c in body[first..].chunks(RECORD) {
+            self.record(c)?;
+        }
+        self.s.write_all(&self.buf)?;
+        Ok(())
+    }
+    fn record(&mut self, plain: &[u8]) -> Result<()> {
+        let at = self.buf.len();
+        self.buf.resize(at + 2 + plain.len() + 16, 0);
+        let n = self.crypto.write_message(self.nonce, plain, &mut self.buf[at + 2..])?;
+        self.nonce += 1;
+        self.buf[at..at + 2].copy_from_slice(&(n as u16).to_le_bytes());
+        Ok(())
+    }
+}
+
+impl Rx {
+    pub fn recv(&mut self) -> Result<(u8, Vec<u8>)> {
+        let mut head = [0; 5];
+        self.fill(&mut head)?;
+        let n = u32::from_le_bytes(head[1..].try_into()?) as usize;
+        ensure!(n <= MAX_MESSAGE, "message too large");
+        let mut body = vec![0; n];
+        self.fill(&mut body)?;
+        Ok((head[0], body))
+    }
+    fn fill(&mut self, out: &mut [u8]) -> Result<()> {
+        let mut done = 0;
+        while done < out.len() {
+            if self.at == self.plain.len() {
+                let c = read_block(&mut self.s)?;
+                ensure!(c.len() >= 16, "short record");
+                self.plain.resize(c.len(), 0);
+                let n = self.crypto.read_message(self.nonce, &c, &mut self.plain)?;
+                self.nonce += 1;
+                self.plain.truncate(n);
+                self.at = 0;
+            }
+            let n = (out.len() - done).min(self.plain.len() - self.at);
+            out[done..done + n].copy_from_slice(&self.plain[self.at..self.at + n]);
+            self.at += n;
+            done += n;
+        }
+        Ok(())
+    }
+}
+
+fn write_block(s: &mut TcpStream, b: &[u8]) -> Result<()> {
+    let mut m = (b.len() as u16).to_le_bytes().to_vec();
+    m.extend_from_slice(b);
+    Ok(s.write_all(&m)?)
+}
+
+fn read_block(s: &mut TcpStream) -> Result<Vec<u8>> {
+    let mut n = [0; 2];
+    s.read_exact(&mut n)?;
+    let mut b = vec![0; u16::from_le_bytes(n) as usize];
+    s.read_exact(&mut b)?;
+    Ok(b)
+}
+
+fn read_byte(s: &mut TcpStream) -> Result<u8> {
+    let mut b = [0];
+    s.read_exact(&mut b)?;
+    Ok(b[0])
+}
+
+fn prologue(mode: u8, id: &Id) -> Vec<u8> {
+    [&MAGIC[..], &[mode], id].concat()
+}
+
+fn channel(s: TcpStream, c: StatelessTransportState) -> Result<(Tx, Rx)> {
+    let crypto = Arc::new(c);
+    Ok((Tx { s: s.try_clone()?, crypto: crypto.clone(), nonce: 0, buf: Vec::new() }, Rx { s, crypto, nonce: 0, plain: Vec::new(), at: 0 }))
+}
+
+fn noise(s: &mut TcpStream, start: bool, key: &Key, prologue: &[u8]) -> Result<StatelessTransportState> {
+    let b = Builder::new(NOISE.parse()?).psk(0, key)?.prologue(prologue)?;
+    let mut h = if start { b.build_initiator()? } else { b.build_responder()? };
+    let (mut buf, mut sink) = ([0; 256], [0; 256]);
+    for step in 0..2 {
+        if (step == 0) == start {
+            let n = h.write_message(&[], &mut buf)?;
+            write_block(s, &buf[..n])?;
+        } else {
+            h.read_message(&read_block(s)?, &mut sink)?;
+        }
+    }
+    Ok(h.into_stateless_transport_mode()?)
+}
+
+// ---------------------------------------------------------------- viewer side
+
+pub const VIEW: u8 = b'V';
+pub const FILES: u8 = b'F';
+const PAIR: u8 = b'P';
+
+fn dial(addr: SocketAddr) -> Result<TcpStream> {
+    let s = TcpStream::connect_timeout(&addr, Duration::from_millis(1500))?;
+    s.set_nodelay(true)?;
+    s.set_read_timeout(Some(Duration::from_secs(4)))?;
+    s.set_write_timeout(Some(Duration::from_secs(4)))?;
+    Ok(s)
+}
+
+pub enum Dialed {
+    Up(Tx, Rx, TcpStream),
+    /// The host answered but does not know this machine.
+    NotPaired,
+}
+
+pub fn connect(addr: SocketAddr, mode: u8, key: &Key) -> Result<Dialed> {
+    let mut s = dial(addr)?;
+    let hello = prologue(mode, &my_id()?);
+    s.write_all(&hello)?;
+    if read_byte(&mut s)? != 1 {
+        return Ok(Dialed::NotPaired);
+    }
+    let c = noise(&mut s, true, key, &hello)?;
+    let (tx, rx) = channel(s.try_clone()?, c)?;
+    Ok(Dialed::Up(tx, rx, s))
+}
+
+/// Asks the host to show a PIN. The returned stream waits for `finish_pairing`.
+pub fn ask_pairing(addr: SocketAddr) -> Result<TcpStream> {
+    let mut s = dial(addr)?;
+    s.write_all(&prologue(PAIR, &my_id()?))?;
+    write_block(&mut s, my_name().as_bytes())?;
+    ensure!(read_byte(&mut s)? == 1, "the PC is not accepting new devices right now");
+    Ok(s)
+}
+
+pub fn finish_pairing(mut s: TcpStream, pin: &str) -> Result<Peer> {
+    let addr = s.peer_addr()?;
+    let id = my_id()?;
+    let (state, msg) = Spake2::<Ed25519Group>::start_a(&Password::new(pin), &Identity::new(&id), &Identity::new(b"host"));
+    write_block(&mut s, &msg)?;
+    let key = state.finish(&read_block(&mut s)?).map_err(|e| anyhow!("{e}"))?;
+    let key: Key = key.try_into().map_err(|_| anyhow!("bad key length"))?;
+    let c = noise(&mut s, true, &key, &prologue(PAIR, &id)).map_err(|_| anyhow!("wrong PIN"))?;
+    let (mut tx, mut rx) = channel(s, c)?;
+    let (_, m) = rx.recv()?;
+    ensure!(m.len() >= 48, "bad pairing answer");
+    let peer = Peer { id: m[..16].try_into()?, key: m[16..48].try_into()?, addr: addr.to_string(), name: clean_name(&m[48..]) };
+    save_peer(peer.clone())?;
+    tx.send(both::PING, &[])?;
+    Ok(peer)
+}
+
+/// Computers running the host on this LAN.
+pub fn discover(wait: Duration) -> Result<Vec<(Id, String, SocketAddr)>> {
+    let u = UdpSocket::bind("0.0.0.0:0")?;
+    u.set_broadcast(true)?;
+    let port = host_port();
+    let mut sent = false;
+    for to in ["255.255.255.255", "127.0.0.1"] {
+        sent |= u.send_to(ASK, (to, port)).is_ok();
+    }
+    ensure!(sent, "no network");
+    let (end, mut b) = (Instant::now() + wait, [0; 256]);
+    let mut found: Vec<(Id, String, SocketAddr)> = Vec::new();
+    while let Some(left) = end.checked_duration_since(Instant::now()).filter(|d| !d.is_zero()) {
+        u.set_read_timeout(Some(left))?;
+        let Ok((n, from)) = u.recv_from(&mut b) else { continue };
+        if let Some(m) = b[..n].strip_prefix(ANSWER).filter(|m| m.len() >= 16) {
+            let id: Id = m[..16].try_into()?;
+            if !found.iter().any(|(i, ..)| *i == id) {
+                found.push((id, clean_name(&m[16..]), SocketAddr::new(from.ip(), port)));
+            }
+        }
+    }
+    Ok(found)
+}
+
+pub fn host_port() -> u16 {
+    std::env::var("SIDESCREEN_PORT").ok().and_then(|s| s.parse().ok()).unwrap_or(PORT)
+}
+
+// ---------------------------------------------------------------- host side
+
+pub fn answer_discovery() -> Result<()> {
+    let u = UdpSocket::bind(("0.0.0.0", host_port()))?;
+    let reply = [ANSWER, &my_id()?, my_name().as_bytes()].concat();
+    let mut b = [0; 64];
+    loop {
+        // Windows reports an earlier unreachable reply as an error here; keep listening.
+        if let Ok((n, from)) = u.recv_from(&mut b) {
+            if &b[..n] == ASK && is_local(from.ip()) {
+                let _ = u.send_to(&reply, from);
+            }
+        }
+    }
+}
+
+pub fn is_local(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(a) => a.is_private() || a.is_loopback() || a.is_link_local(),
+        IpAddr::V6(_) => false,
+    }
+}
+
+/// Shows and withdraws the PIN on the host.
+pub trait PinDialog: Send + Sync {
+    fn show(&self, name: &str, from: IpAddr, pin: &str);
+    fn hide(&self);
+    /// The person closed the dialog, which refuses the device.
+    fn refused(&self) -> bool;
+}
+
+struct Pending {
+    id: Id,
+    pin: String,
+    tries: u32,
+    until: Instant,
+}
+
+pub struct Door {
+    pending: Mutex<Option<Pending>>,
+    quiet_until: Mutex<Instant>,
+    dialog: Box<dyn PinDialog>,
+}
+
+impl Door {
+    pub fn new(dialog: Box<dyn PinDialog>) -> Self {
+        Door { pending: Mutex::new(None), quiet_until: Mutex::new(Instant::now()), dialog }
+    }
+
+    /// Handles a new connection up to the point where it is trusted.
+    pub fn admit(&self, mut s: TcpStream) -> Result<Option<(u8, Id, Tx, Rx, TcpStream)>> {
+        s.set_nodelay(true)?;
+        s.set_read_timeout(Some(Duration::from_secs(4)))?;
+        s.set_write_timeout(Some(Duration::from_secs(4)))?;
+        let mut hello = [0; 21];
+        s.read_exact(&mut hello)?;
+        ensure!(hello[..4] == MAGIC[..], "not a SideScreen viewer");
+        let (mode, id): (u8, Id) = (hello[4], hello[5..].try_into()?);
+        match mode {
+            VIEW | FILES => {
+                let Some(peer) = peers().into_iter().find(|p| p.id == id) else {
+                    s.write_all(&[0])?;
+                    return Ok(None);
+                };
+                s.write_all(&[1])?;
+                let c = noise(&mut s, false, &peer.key, &hello)?;
+                let (tx, rx) = channel(s.try_clone()?, c)?;
+                Ok(Some((mode, id, tx, rx, s)))
+            }
+            PAIR => {
+                let r = self.pair(&mut s, id);
+                if let Err(e) = &r {
+                    let _ = s.write_all(&[0]);
+                    bail!("pairing: {e}");
+                }
+                Ok(None)
+            }
+            _ => bail!("unknown mode"),
+        }
+    }
+
+    fn pair(&self, s: &mut TcpStream, id: Id) -> Result<()> {
+        let name = clean_name(&read_block(s)?);
+        let from = s.peer_addr()?.ip();
+        let pin = {
+            let mut p = self.pending.lock().unwrap();
+            if p.as_ref().is_some_and(|p| self.dialog.refused() || p.until < Instant::now()) {
+                if self.dialog.refused() {
+                    *self.quiet_until.lock().unwrap() = Instant::now() + Duration::from_secs(30);
+                }
+                self.dialog.hide();
+                *p = None;
+            }
+            match &*p {
+                Some(p) if p.id == id => p.pin.clone(),
+                Some(_) => bail!("another device is pairing"),
+                None => {
+                    ensure!(*self.quiet_until.lock().unwrap() <= Instant::now(), "refused a moment ago");
+                    let pin = format!("{:06}", rand::random_range(0..1_000_000u32));
+                    self.dialog.show(&name, from, &pin);
+                    *p = Some(Pending { id, pin: pin.clone(), tries: 0, until: Instant::now() + Duration::from_secs(120) });
+                    pin
+                }
+            }
+        };
+        s.write_all(&[1])?;
+        s.set_read_timeout(Some(Duration::from_secs(120)))?;
+        let theirs = read_block(s)?;
+        s.set_read_timeout(Some(Duration::from_secs(4)))?;
+        {
+            // Counted before checking, so dropping the connection does not give free guesses.
+            let mut p = self.pending.lock().unwrap();
+            let q = p.as_mut().filter(|q| q.id == id && q.pin == pin && q.until > Instant::now()).context("PIN expired")?;
+            ensure!(!self.dialog.refused(), "refused");
+            q.tries += 1;
+            if q.tries >= 3 {
+                *p = None;
+            }
+        }
+        let (state, msg) = Spake2::<Ed25519Group>::start_b(&Password::new(&pin), &Identity::new(&id), &Identity::new(b"host"));
+        let key: Key = state.finish(&theirs).map_err(|e| anyhow!("{e}"))?.try_into().map_err(|_| anyhow!("bad key length"))?;
+        write_block(s, &msg)?;
+        let c = noise(s, false, &key, &prologue(PAIR, &id));
+        if c.is_err() && self.pending.lock().unwrap().is_none() {
+            self.dialog.hide();
+        }
+        let (mut tx, mut rx) = channel(s.try_clone()?, c.map_err(|_| anyhow!("wrong PIN"))?)?;
+        let new: Key = rand::random();
+        tx.send(both::PING, &[&my_id()?[..], &new, my_name().as_bytes()].concat())?;
+        rx.recv()?;
+        save_peer(Peer { id, key: new, addr: "-".into(), name })?;
+        *self.pending.lock().unwrap() = None;
+        self.dialog.hide();
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------- outgoing queue
+
+#[derive(Default)]
+struct Queues {
+    /// Input, pointer, clipboard; then picture; then files.
+    q: [VecDeque<(u8, Vec<u8>)>; 3],
+    closed: bool,
+}
+
+/// Messages waiting to be sent. Small urgent ones overtake the picture, which overtakes files.
+#[derive(Default)]
+pub struct Outbox {
+    q: Mutex<Queues>,
+    cv: Condvar,
+}
+
+impl Outbox {
+    pub fn urgent(&self, kind: u8, body: Vec<u8>) {
+        self.push(0, kind, body)
+    }
+    pub fn video(&self, kind: u8, body: Vec<u8>) {
+        self.push(1, kind, body)
+    }
+    fn push(&self, lane: usize, kind: u8, body: Vec<u8>) {
+        let mut q = self.q.lock().unwrap();
+        if !q.closed {
+            q.q[lane].push_back((kind, body));
+            self.cv.notify_all();
+        }
+    }
+    /// Waits for room, so a large file never piles up in memory. False once closed.
+    pub fn file(&self, kind: u8, body: Vec<u8>) -> bool {
+        let mut q = self.q.lock().unwrap();
+        while q.q[2].len() >= 4 && !q.closed {
+            q = self.cv.wait(q).unwrap();
+        }
+        if !q.closed {
+            q.q[2].push_back((kind, body));
+            self.cv.notify_all();
+        }
+        !q.closed
+    }
+    pub fn close(&self) {
+        self.q.lock().unwrap().closed = true;
+        self.cv.notify_all();
+    }
+    /// Sends until closed or the link fails. An idle link carries a ping every 500 ms.
+    pub fn run(&self, tx: &mut Tx) -> Result<()> {
+        loop {
+            let m = {
+                let mut q = self.q.lock().unwrap();
+                loop {
+                    if q.closed {
+                        return Ok(());
+                    }
+                    if let Some(m) = q.q.iter_mut().find_map(VecDeque::pop_front) {
+                        break m;
+                    }
+                    let (g, t) = self.cv.wait_timeout(q, Duration::from_millis(500)).unwrap();
+                    q = g;
+                    if t.timed_out() {
+                        break (both::PING, vec![]);
+                    }
+                }
+            };
+            self.cv.notify_all();
+            tx.send(m.0, &m.1)?;
+        }
+    }
+}
+
+// ---------------------------------------------------------------- files
+
+pub fn send_file(path: &Path, put: &mut dyn FnMut(u8, Vec<u8>) -> Result<()>) -> Result<()> {
+    let mut f = fs::File::open(path).with_context(|| format!("cannot open {}", path.display()))?;
+    let meta = f.metadata()?;
+    ensure!(meta.is_file(), "{} is a folder; send files or a zip", path.display());
+    let name = path.file_name().context("no file name")?.to_string_lossy();
+    put(both::FILE_BEGIN, [&meta.len().to_le_bytes()[..], name.as_bytes()].concat())?;
+    loop {
+        let mut b = vec![0; 256 << 10];
+        let n = f.read(&mut b)?;
+        if n == 0 {
+            break;
+        }
+        b.truncate(n);
+        put(both::FILE_DATA, b)?;
+    }
+    put(both::FILE_END, vec![])
+}
+
+pub fn downloads() -> PathBuf {
+    let d = std::env::var_os("SIDESCREEN_DOWNLOADS").map(PathBuf::from).unwrap_or_else(|| home().join("Downloads"));
+    if d.is_dir() { d } else { home() }
+}
+
+/// Receives files into Downloads. Never overwrites, never leaves the folder.
+#[derive(Default)]
+pub struct Inbox {
+    now: Option<(fs::File, PathBuf, String, u64)>,
+}
+
+fn safe_name(n: &str) -> String {
+    let n = n.rsplit(['/', '\\']).next().unwrap_or("");
+    let s: String = n.chars().map(|c| if c.is_control() || "<>:\"|?*".contains(c) { '_' } else { c }).take(150).collect();
+    let s = s.trim_matches(['.', ' ']).to_owned();
+    let stem = s.split('.').next().unwrap_or("").to_ascii_uppercase();
+    let device = matches!(&*stem, "CON" | "PRN" | "AUX" | "NUL") || (stem.len() == 4 && (stem.starts_with("COM") || stem.starts_with("LPT")));
+    if s.is_empty() || device { format!("file_{s}") } else { s }
+}
+
+impl Inbox {
+    /// Returns the finished file's path when one is complete.
+    pub fn take(&mut self, kind: u8, body: &[u8]) -> Result<Option<PathBuf>> {
+        match kind {
+            both::FILE_BEGIN => {
+                self.abandon();
+                ensure!(body.len() > 8, "bad file header");
+                let name = safe_name(&String::from_utf8_lossy(&body[8..]));
+                let part = downloads().join(format!(".{:016x}.part", rand::random::<u64>()));
+                let f = fs::OpenOptions::new().write(true).create_new(true).open(&part)?;
+                self.now = Some((f, part, name, u64::from_le_bytes(body[..8].try_into()?)));
+            }
+            both::FILE_DATA => {
+                let (f, .., left) = self.now.as_mut().context("no file open")?;
+                *left = left.checked_sub(body.len() as u64).context("file longer than announced")?;
+                f.write_all(body)?;
+            }
+            both::FILE_END => {
+                let (_, _, _, left) = self.now.as_ref().context("no file open")?;
+                ensure!(*left == 0, "file is incomplete");
+                let (f, part, name, _) = self.now.take().unwrap();
+                f.sync_all()?;
+                drop(f);
+                let (stem, ext) = match name.rfind('.') {
+                    Some(i) if i > 0 => name.split_at(i),
+                    _ => (&*name, ""),
+                };
+                for n in 0..1000 {
+                    let to = downloads().join(if n == 0 { name.clone() } else { format!("{stem} ({n}){ext}") });
+                    // Reserving the name first keeps an existing file safe.
+                    if fs::OpenOptions::new().write(true).create_new(true).open(&to).is_ok() {
+                        fs::rename(&part, &to)?;
+                        return Ok(Some(to));
+                    }
+                }
+                bail!("no free name for {name}");
+            }
+            _ => {}
+        }
+        Ok(None)
+    }
+    fn abandon(&mut self) {
+        if let Some((f, part, ..)) = self.now.take() {
+            drop(f);
+            let _ = fs::remove_file(part);
+        }
+    }
+}
+
+impl Drop for Inbox {
+    fn drop(&mut self) {
+        self.abandon();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn names_stay_in_the_folder() {
+        for (a, b) in [("../../etc/passwd", "passwd"), ("C:\\Windows\\x.dll", "x.dll"), ("..", "file_"), ("a:b?.txt", "a_b_.txt"), ("NUL.txt", "file_NUL.txt"), ("été.pdf", "été.pdf"), (".bashrc", "bashrc")] {
+            assert_eq!(safe_name(a), b);
+        }
+    }
+
+    #[test]
+    fn only_lan_addresses() {
+        assert!(is_local("192.168.1.4".parse().unwrap()));
+        assert!(is_local("10.0.0.4".parse().unwrap()));
+        assert!(!is_local("8.8.8.8".parse().unwrap()));
+    }
+}
