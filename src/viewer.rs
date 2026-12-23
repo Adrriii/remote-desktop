@@ -1,5 +1,5 @@
 //! The Linux window: shows the picture and passes on input. Speaks Wayland directly, so the
-//! program needs no libraries on the laptop.
+//! program needs no libraries on the viewer.
 //!
 //! Layers, bottom to top: background (gets all input), picture, the PC's pointer, then the
 //! sheets of the interface.
@@ -358,7 +358,7 @@ fn show(target: Option<net::Id>, address: Option<String>) -> Result<()> {
     if let Ok(m) = globals.bind::<ZxdgDecorationManagerV1, _, _>(&qh, 1..=1, ()) {
         m.get_toplevel_decoration(&toplevel, &qh, ()).set_mode(Mode::ClientSide);
     }
-    // A second screen should not go dark because the laptop itself is not being touched.
+    // A second screen should not go dark because the viewing computer itself is not being touched.
     if let Ok(m) = globals.bind::<ZwpIdleInhibitManagerV1, _, _>(&qh, 1..=1, ()) {
         m.create_inhibitor(&surface, &qh, ());
     }
@@ -957,7 +957,7 @@ impl App {
 
     // ------------------------------------------------------------ pointer
 
-    /// Laptop units per PC pixel.
+    /// Viewer units per PC pixel.
     fn ratio(&self) -> f64 {
         self.shown.2 as f64 / self.crop.2.max(1) as f64
     }
@@ -1022,7 +1022,7 @@ impl App {
         self.cursor_now = want;
     }
 
-    /// Shows the PC's pointer as part of the picture, or hands over to the laptop's own.
+    /// Shows the PC's pointer as part of the picture, or hands over to the viewer's own.
     fn place_ghost(&mut self, on: bool, x: i32, y: i32) {
         if !on {
             return self.ghost_off();
@@ -1400,7 +1400,7 @@ impl App {
 
     // ------------------------------------------------------------ clipboard and dropped files
 
-    /// Puts text copied on the PC on the laptop's clipboard.
+    /// Puts text copied on the PC on the viewer's clipboard.
     fn offer_text(&mut self, text: String) {
         let (Some(m), Some(d)) = (&self.data_manager, &self.data_device) else { return };
         *self.last_clip.lock().unwrap() = text.clone();
@@ -1425,7 +1425,7 @@ impl App {
         Some(r)
     }
 
-    /// Text copied on the laptop goes to the PC.
+    /// Text copied on the viewer goes to the PC.
     fn send_selection(&mut self, conn: &Connection) {
         let Some((offer, mimes)) = &self.selection else { return };
         // Password managers mark what should not leave the machine.
@@ -1498,7 +1498,7 @@ impl Dispatch<XdgToplevel, ()> for App {
                 let maximized = has(xdg_toplevel::State::Maximized);
                 a.asked = (width, height);
                 if width == 0 && (a.fullscreen != full || a.maximized != maximized) {
-                    // Left to us: something that fits any laptop.
+                    // Left to us: something that fits any screen.
                     a.window = (1280, 800);
                 }
                 a.maximized = maximized;
@@ -1753,7 +1753,7 @@ mod tests {
 
     #[test]
     fn dropped_files_are_found() {
-        let l = "# comment\r\nfile:///home/a/caf%C3%A9%20100%25.txt\r\nfile://laptop/tmp/x\r\nhttps://example.com/y\r\n";
+        let l = "# comment\r\nfile:///home/a/caf%C3%A9%20100%25.txt\r\nfile://elsewhere/tmp/x\r\nhttps://example.com/y\r\n";
         assert_eq!(dropped_paths(l), [PathBuf::from("/home/a/café 100%.txt"), PathBuf::from("/tmp/x")]);
     }
 

@@ -372,7 +372,7 @@ fn set_clipboard(text: &str) -> Result<()> {
 }
 
 fn clipboard_watch(s: &Session) {
-    // What was copied before the laptop connected stays where it is.
+    // What was copied before the viewer connected stays where it is.
     let mut seen = unsafe { GetClipboardSequenceNumber() };
     while s.live() {
         let n = unsafe { GetClipboardSequenceNumber() };

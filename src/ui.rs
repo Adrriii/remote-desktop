@@ -346,7 +346,7 @@ pub fn icon(p: &mut Paint, i: Icon, cx: f32, cy: f32, size: f32, color: u32) {
     }
 }
 
-/// The laptop's pointer over the interface, tip at 1, 1. Fits in 16 by 24 units.
+/// The viewer's pointer over the interface, tip at 1, 1. Fits in 16 by 24 units.
 pub fn arrow(p: &mut Paint) {
     const SHAPE: [(f32, f32); 7] = [(1.0, 1.0), (1.0, 18.0), (5.0, 14.2), (7.8, 20.6), (10.6, 19.4), (7.9, 13.2), (13.2, 13.2)];
     let k = p.k;
@@ -369,7 +369,7 @@ pub fn arrow(p: &mut Paint) {
     p.shape(all, 0xffffff, 1.0, dist);
 }
 
-/// The app's mark: a screen with a second one, the laptop, in front of it.
+/// The app's mark: a screen with another device's in front of it.
 pub fn mark(p: &mut Paint, x: f32, y: f32, size: f32) {
     let u = size / 64.0;
     let a = |l: f32, t: f32, w: f32, h: f32| area(x + l * u, y + t * u, w * u, h * u);
@@ -379,13 +379,12 @@ pub fn mark(p: &mut Paint, x: f32, y: f32, size: f32) {
     p.fill(a(14.5, 17.5, 27.0, 17.0), 1.8 * u, 0x2c3743, 1.0);
     // Cut-out, so the two shapes stay apart at 16 pixels.
     p.fill(a(25.5, 26.5, 31.0, 24.5), 5.0 * u, 0x1e2731, 1.0);
-    p.fill(a(28.5, 29.5, 25.0, 17.0), 3.0 * u, ACCENT, 1.0);
-    p.fill(a(25.0, 46.5, 32.0, 4.0), 2.0 * u, ACCENT, 1.0);
+    p.fill(a(28.5, 29.5, 25.0, 18.5), 3.5 * u, ACCENT, 1.0);
 }
 
-// ---------------------------------------------------------------- laptop: full-screen states
+// ---------------------------------------------------------------- viewer: full-screen states
 
-/// What the laptop is doing.
+/// What the viewer is doing.
 #[derive(Clone, PartialEq, Debug)]
 pub enum Stage {
     /// Looking for a PC; `true` once that takes long enough to offer typing its address.
@@ -527,7 +526,7 @@ pub fn stage(p: &mut Paint, s: &Stage, typed: &str, t: f32, over_picture: bool, 
     hits
 }
 
-// ---------------------------------------------------------------- laptop: around the picture
+// ---------------------------------------------------------------- viewer: around the picture
 
 /// The tab strip above the picture: one tab per screen of the PC, all of them on the left.
 #[derive(Clone, PartialEq, Debug, Default)]
@@ -750,7 +749,7 @@ pub fn notice(p: &mut Paint, text: &str) {
 /// The windows shown on the PC, all 440 by 340 units.
 #[derive(Clone, PartialEq, Debug)]
 pub enum Panel {
-    /// Laptop name, address, PIN, share of its time left.
+    /// Name of the other device, address, PIN, share of its time left.
     Pin(String, String, String, f32),
     Install,
     Installing,
@@ -783,7 +782,7 @@ pub fn panel(p: &mut Paint, s: &Panel, t: f32, hover: Option<Action>) -> Hits {
             }
             p.fill(area(cx - 172.0, 186.0, 344.0, 4.0), 2.0, RAISED, 1.0);
             p.fill(area(cx - 172.0, 186.0, 344.0 * left.clamp(0.02, 1.0), 4.0), 2.0, ACCENT, 1.0);
-            p.centered(Face::Regular, 14.0, cx, 222.0, TEXT, "Type this PIN on the laptop.");
+            p.centered(Face::Regular, 14.0, cx, 222.0, TEXT, "Type this PIN on the other device.");
             p.centered(Face::Regular, 14.0, cx, 244.0, SOFT, "Not you? Refuse, and nothing is shared.");
             buttons.push(("Refuse", Action::Close, false));
         }
@@ -796,9 +795,9 @@ pub fn panel(p: &mut Paint, s: &Panel, t: f32, hover: Option<Action>) -> Hits {
         }
         _ => {
             let (title, body): (&str, String) = match s {
-                Panel::Install => ("Install remote-desktop", "Use this PC from your laptop, or your laptop as a second screen. It starts when you log in, and only devices you pair with a PIN can connect.".into()),
-                Panel::Installed => ("This PC is ready", "Open remote.adri-web.dev on your laptop and choose this PC. A PIN appears here the first time.".into()),
-                Panel::Remove => ("Remove remote-desktop?", "Paired laptops will no longer be able to connect to this PC.".into()),
+                Panel::Install => ("Install remote-desktop", "Use this PC from your other devices. It starts when you log in, and only devices you pair with a PIN can connect.".into()),
+                Panel::Installed => ("This PC is ready", "Open remote.adri-web.dev on another device and choose this PC. A PIN appears here the first time.".into()),
+                Panel::Remove => ("Remove remote-desktop?", "Paired devices will no longer be able to connect to this PC.".into()),
                 Panel::Removed => ("remote-desktop is removed", "You can install it again at any time from remote.adri-web.dev.".into()),
                 Panel::Failed(e) => ("That did not work", e.clone()),
                 _ => unreachable!(),

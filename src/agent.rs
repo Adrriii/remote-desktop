@@ -25,7 +25,7 @@ fn devices() -> String {
     let peers = net::peers();
     let start = format!("{{\"version\":\"{}\",\"name\":{},\"host\":{}", env!("CARGO_PKG_VERSION"), json(&net::my_name()), cfg!(windows));
     if cfg!(windows) {
-        // Laptops connect to this PC; there is nothing here to open.
+        // Viewers connect to this PC; there is nothing here to open.
         let names: Vec<String> = peers.iter().map(|p| format!("{{\"id\":\"{}\",\"name\":{}}}", net::hex(&p.id), json(&p.name))).collect();
         let viewer = crate::stream::current().map_or("null".into(), |s| json(&s.name));
         return format!("{start},\"viewer\":{viewer},\"paired\":[{}],\"devices\":[]}}", names.join(","));
@@ -141,7 +141,7 @@ mod tests {
         assert_eq!(ask(SITE, "evil.example:47821", "POST /open"), "403 Forbidden");
         assert_eq!(answer("GET /devices HTTP/1.1\r\nHost: 127.0.0.1:47821\r\n\r\n", &|_, _| Ok(())).0, "403 Forbidden");
         assert_eq!(ask(SITE, "127.0.0.1:47821", "POST /open?address=192.168.1.20"), if cfg!(windows) { "404 Not Found" } else { "200 OK" });
-        assert!(is_address("office-pc.local:47820") && is_address("[fe80::1]:47820"));
+        assert!(is_address("some-pc.local:47820") && is_address("[fe80::1]:47820"));
         assert!(!is_address("--help") && !is_address("a b") && !is_address(""));
         assert_eq!(query("/rename?id=00ff&name=Caf%C3%A9%20%26%20co", "name").as_deref(), Some("Café & co"));
         assert_eq!(json("a\"<b>\\"), "\"a\\\"\\u003cb\\u003e\\\\\"");

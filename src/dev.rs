@@ -97,7 +97,7 @@ pub fn previews(dir: &Path) -> Result<()> {
         ("pin", Stage::Pin("DESKTOP-PC".into(), None), "428"),
         ("pin-wrong", Stage::Pin("A computer with a remarkably long name".into(), Some("That PIN was not right. Check your PC and try again.".into())), ""),
         ("lost", Stage::Lost("DESKTOP-PC".into()), ""),
-        ("taken", Stage::Taken("Living room laptop".into()), ""),
+        ("taken", Stage::Taken("Living room".into()), ""),
         ("message", Stage::Message("This PC is showing a protected screen, such as an admin prompt or the lock screen.\nThe picture comes back when that closes.".into()), ""),
     ];
     for (n, s, typed) in &stages {
@@ -116,7 +116,7 @@ pub fn previews(dir: &Path) -> Result<()> {
     ui::options(&mut p, &Options { host: "DESKTOP-PC".into(), fit: true, system_keys: true, clipboard: true, facts, ..Default::default() }, Some(Action::Upload));
     save(&p, &dir.join("options.png"))?;
     for (n, s) in [
-        ("pin", Panel::Pin("laptop".into(), "192.168.1.42".into(), "428913".into(), 0.7)),
+        ("pin", Panel::Pin("Study".into(), "192.168.1.42".into(), "428913".into(), 0.7)),
         ("install", Panel::Install),
         ("installing", Panel::Installing),
         ("installed", Panel::Installed),

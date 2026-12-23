@@ -93,7 +93,7 @@ pub trait Machine: Send + Sync + 'static {
     /// Position and size of every screen; asked every second to notice changes, so it must be quick.
     fn layout(&self) -> Vec<[i32; 4]>;
     fn open(&self, s: &Screen) -> Result<Box<dyn Source>>;
-    /// Lets the person choose files to send to the laptop.
+    /// Lets the person choose files to send to the viewer.
     fn pick_files(&self);
     fn input(&self, i: Input);
     fn set_clipboard(&self, text: &str);
@@ -111,7 +111,7 @@ struct Acks {
     waiting: VecDeque<(u32, usize, Instant)>,
     /// Bytes per second the link has shown it can carry.
     rate: f64,
-    /// Capture to shown on the laptop, in milliseconds.
+    /// Capture to shown on the viewer, in milliseconds.
     delay: Vec<f64>,
 }
 
@@ -135,7 +135,7 @@ impl Session {
         self.out.close();
         let _ = self.sock.shutdown(std::net::Shutdown::Both);
     }
-    /// Sent away from the PC: the laptop stays disconnected until asked back.
+    /// Sent away from the PC: the viewer stays disconnected until asked back.
     pub fn dismiss(&self) {
         self.out.urgent(to_viewer::TAKEN, vec![]);
         std::thread::sleep(Duration::from_millis(100));
@@ -224,7 +224,7 @@ fn view(peer: &net::Peer, mut tx: net::Tx, mut rx: net::Rx, sock: TcpStream, m: 
         audio: AtomicBool::new(false),
         area: Mutex::new((0, 0, 1, 1)),
     });
-    // The newest viewer wins, so a laptop that lost its link gets straight back in.
+    // The newest viewer wins, so a viewer that lost its link gets straight back in.
     let old = CURRENT.lock().unwrap().replace(s.clone());
     if let Some(old) = old.filter(|o| o.live()) {
         if old.id != s.id {
@@ -612,16 +612,16 @@ fn hold(held: &mut HashSet<(bool, u16)>, what: (bool, u16), down: bool) -> bool 
     }
 }
 
-/// Nothing stays pressed on the PC when the laptop leaves or loses the link.
+/// Nothing stays pressed on the PC when the viewer leaves or loses the link.
 fn release(held: &mut HashSet<(bool, u16)>, m: &dyn Machine) {
     for (is_button, c) in held.drain() {
         m.input(if is_button { Input::Button(c as u8, false) } else { Input::Key(c, false) });
     }
 }
 
-// ---------------------------------------------------------------- files to the laptop
+// ---------------------------------------------------------------- files to the viewer
 
-/// Leaves a list of files for the running host, which sends them to the connected laptop.
+/// Leaves a list of files for the running host, which sends them to the connected viewer.
 pub fn queue_files(paths: &[String]) -> Result<()> {
     ensure!(!paths.is_empty(), "Choose at least one file.");
     let dir = net::data_dir().join("outbox");
@@ -649,7 +649,7 @@ fn outgoing_files(s: &Session, m: &dyn Machine) {
             let _ = std::fs::remove_file(e.path());
             for p in list.lines() {
                 let r = net::send_file(p.as_ref(), &mut |k, b| {
-                    ensure!(s.out.file(k, b), "the laptop disconnected");
+                    ensure!(s.out.file(k, b), "the other device disconnected");
                     Ok(())
                 });
                 m.log(&match r {

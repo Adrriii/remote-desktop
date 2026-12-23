@@ -43,7 +43,6 @@ function h(tag, props = {}, ...children) {
 
 const shapes = {
   screen: 'M3 5.5A1.5 1.5 0 0 1 4.5 4h15A1.5 1.5 0 0 1 21 5.5v9a1.5 1.5 0 0 1-1.5 1.5h-15A1.5 1.5 0 0 1 3 14.5zM12 16v4M8 20h8',
-  laptop: 'M5 6.5A1.5 1.5 0 0 1 6.5 5h11A1.5 1.5 0 0 1 19 6.5V15H5zM2.5 18.5h19',
   pencil: 'M4 20l1-4.5L16.5 4 20 7.5 8.5 19zM14 6.5L17.5 10',
   bin: 'M4.5 7h15M9.5 7V4.5h5V7M6.5 7l1 12.5h9l1-12.5M10 11v5M14 11v5',
   down: 'M12 4v11M7 10.5l5 5 5-5M5 20h14',
@@ -65,7 +64,7 @@ function draw() {
   main.replaceChildren(...[
     trouble && h('p', { class: 'trouble', role: 'alert' }, trouble),
     data && LATEST !== 'dev' && data.version !== LATEST && step === 'start' && update(),
-    ...(step === 'installing' ? [installing()] : data ? (data.host ? pc() : laptop()) : [setup()]),
+    ...(step === 'installing' ? [installing()] : data ? (data.host ? pc() : viewer()) : [setup()]),
   ].filter(Boolean));
   main.querySelector('[autofocus]')?.focus();
 }
@@ -93,7 +92,7 @@ function device({ id, name, icon: shape, state, on, open, tools = true }) {
 }
 
 // On the computer that views: its PCs, one click to open.
-function laptop() {
+function viewer() {
   const list = data.devices.map(d => device({
     id: d.id, name: d.name, icon: 'screen', on: d.online, tools: d.paired,
     state: opening === d.id ? 'Opening…' : !d.paired ? 'New. Its screen will show a PIN to type here' : d.online ? 'Online' : 'Offline',
@@ -124,12 +123,12 @@ function pc() {
     h('section', {}, h('h2', {}, 'This device'),
       h('ul', { class: 'devices' }, device({
         id: 'me', name: data.name, icon: 'screen', on: true, tools: false,
-        state: data.viewer ? `${data.viewer} is connected` : 'Ready to be opened from your laptop',
+        state: data.viewer ? `${data.viewer} is connected` : 'Ready to be opened from another device',
       }))),
-    data.paired.length > 0 && h('section', {}, h('h2', {}, 'Paired laptops'),
-      h('ul', { class: 'devices' }, data.paired.map(p => device({ ...p, icon: 'laptop', on: data.viewer === p.name, state: data.viewer === p.name ? 'Connected' : 'Can open this PC' })))),
-    h('section', {}, h('h2', {}, data.paired.length ? 'Set up another laptop' : 'Now set up your laptop'),
-      h('p', { class: 'lead' }, `On the Linux laptop, open ${location.host} and click Install. This PC then shows up there.`)),
+    data.paired.length > 0 && h('section', {}, h('h2', {}, 'Paired devices'),
+      h('ul', { class: 'devices' }, data.paired.map(p => device({ ...p, icon: 'screen', on: data.viewer === p.name, state: data.viewer === p.name ? 'Connected' : 'Can open this PC' })))),
+    h('section', {}, h('h2', {}, 'Set up another device'),
+      h('p', { class: 'lead' }, `On a Linux computer, open ${location.host} and click Install. This PC then shows up there.`)),
   ].filter(Boolean);
 }
 
@@ -149,8 +148,8 @@ function install(label) {
 
 function setup() {
   if (os === 'other') {
-    return h('section', {}, h('h2', {}, 'Your Windows PC, on your Linux laptop'),
-      h('p', { class: 'lead' }, `Open ${location.host} on the PC and on the laptop, and click Install on each. This device cannot be used with it.`));
+    return h('section', {}, h('h2', {}, 'Your Windows PCs, from any Linux computer'),
+      h('p', { class: 'lead' }, `Open ${location.host} on each computer and click Install. This device is not supported.`));
   }
   if (access === 'denied' && memory.get('installed')) {
     return h('section', {}, h('h2', {}, 'Your browser is blocking the app'),
@@ -165,10 +164,10 @@ function setup() {
         h('button', { class: 'plain', onclick: () => { memory.set('installed', ''); shown = ''; draw(); } }, 'Install again')));
   }
   return h('section', {},
-    h('h2', {}, os === 'windows' ? 'Open this PC from your laptop' : 'Open your PC from this laptop'),
+    h('h2', {}, os === 'windows' ? 'Open this PC from another device' : 'Open your PCs from this computer'),
     h('p', { class: 'lead' }, os === 'windows'
-      ? 'Install remote-desktop here, then on your Linux laptop. Both need to be on the same network.'
-      : 'Install remote-desktop here and on your Windows PC. Both need to be on the same network.'),
+      ? 'Install remote-desktop here and on the Linux computer you want to open it from. Both need to be on the same network.'
+      : 'Install remote-desktop here and on every Windows PC you want to open. They need to be on the same network.'),
     install('Install'),
     h('p', { class: 'lead' }, h('button', { class: 'link', onclick: () => { memory.set('installed', '1'); listen(); shown = ''; draw(); } }, 'Already installed on this computer')));
 }
@@ -180,7 +179,7 @@ function installing() {
   const cancel = h('button', { class: 'link', onclick: () => { step = 'start'; if (!data) memory.set('installed', ''); draw(); } }, 'Back');
   const steps = os === 'windows' ? [
     item('Open remote-desktop.exe', h('p', {}, 'It is in your browser’s downloads. Windows does not know this app yet: if it says it protected your PC, choose More info, then Run anyway.')),
-    item('Click Install', h('p', {}, 'Windows asks once for permission, so that your laptop can reach this PC.')),
+    item('Click Install', h('p', {}, 'Windows asks once for permission, so that your other devices can reach this PC.')),
     item('Come back here', allow || h('p', {}, 'This page continues by itself.')),
   ] : [
     item('Open the downloaded file', h('p', {}, 'It is in your browser’s downloads. Your software app opens.')),

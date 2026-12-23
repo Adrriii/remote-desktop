@@ -24,7 +24,14 @@ fn target() -> Result<PathBuf> {
 
 fn shortcuts() -> Result<[PathBuf; 2]> {
     let w = PathBuf::from(std::env::var_os("APPDATA").context("no APPDATA")?).join(r"Microsoft\Windows");
-    Ok([w.join(r"SendTo\Laptop (remote-desktop).lnk"), w.join(r"Start Menu\Programs\remote-desktop.lnk")])
+    Ok([w.join(r"SendTo\remote-desktop.lnk"), w.join(r"Start Menu\Programs\remote-desktop.lnk")])
+}
+
+/// Version 0.1.0 used another name in the Send to menu.
+fn remove_old_shortcut() {
+    if let Ok([send, _]) = shortcuts() {
+        let _ = std::fs::remove_file(send.with_file_name("Laptop (remote-desktop).lnk"));
+    }
 }
 
 fn set(key: &str, name: &str, value: &str) -> Result<()> {
@@ -86,13 +93,13 @@ fn has_rule() -> bool {
     c.args(["advfirewall", "firewall", "show", "rule", &format!("name={NAME}")]).output().is_ok_and(|o| o.status.success())
 }
 
-/// Lets laptops on the same network, or on Tailscale, reach this program and nothing else.
+/// Lets devices on the same network, or on Tailscale, reach this program and nothing else.
 fn open_firewall(exe: &Path) -> Result<()> {
     if has_rule() || net::listen_on() == "127.0.0.1" {
         return Ok(());
     }
     let rule = format!("advfirewall firewall add rule name={NAME} dir=in action=allow program=\"{}\" profile=any remoteip=localsubnet,100.64.0.0/10", exe.display());
-    let code = elevated(w!("netsh.exe"), &rule).map_err(|_| anyhow::anyhow!("Windows needs your permission so your laptop can reach this PC. Run the installer again and choose Yes."))?;
+    let code = elevated(w!("netsh.exe"), &rule).map_err(|_| anyhow::anyhow!("Windows needs your permission so your other devices can reach this PC. Run the installer again and choose Yes."))?;
     ensure!(code == 0, "Windows did not accept the firewall rule (code {code}).");
     Ok(())
 }
@@ -134,6 +141,7 @@ fn install() -> Result<()> {
             l.cast::<IPersistFile>()?.Save(&HSTRING::from(path.as_os_str()), true)?;
         }
     }
+    remove_old_shortcut();
     Command::new(&exe).arg("host").spawn().context("The program could not be started.")?;
     Ok(())
 }
@@ -179,6 +187,7 @@ fn remove() -> Result<()> {
         let _ = RegDeleteTreeW(HKEY_CURRENT_USER, &HSTRING::from(LINKS));
         let _ = RegDeleteTreeW(HKEY_CURRENT_USER, &HSTRING::from(APPS));
     }
+    remove_old_shortcut();
     for s in shortcuts()? {
         let _ = std::fs::remove_file(s);
     }

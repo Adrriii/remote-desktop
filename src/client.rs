@@ -216,7 +216,7 @@ impl Client {
                 Err(e) => eprintln!("{addr}: {e:#}"),
             }
         }
-        // A PC that forgot this laptop pairs again; without any pairing the first PC found does.
+        // A PC that forgot this computer pairs again; without any pairing the first PC found does.
         let addr = match (unknown, &typed) {
             (Some(a), _) => a,
             (None, Some(t)) => match resolve(t) {

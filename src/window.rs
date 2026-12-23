@@ -293,7 +293,7 @@ unsafe fn update_tray(hwnd: HWND, add: bool) {
     }
 }
 
-/// Asks which files to send to the laptop. One question at a time.
+/// Asks which files to send to the viewer. One question at a time.
 pub fn pick_files() {
     static ASKING: Mutex<()> = Mutex::new(());
     std::thread::spawn(|| {
@@ -322,7 +322,7 @@ fn ask_files(owner: HWND) -> Vec<String> {
         hwndOwner: owner,
         lpstrFile: PWSTR(buf.as_mut_ptr()),
         nMaxFile: buf.len() as u32,
-        lpstrTitle: w!("Send files to the laptop"),
+        lpstrTitle: w!("Send files to the connected device"),
         Flags: OFN_ALLOWMULTISELECT | OFN_EXPLORER | OFN_FILEMUSTEXIST | OFN_NOCHANGEDIR,
         ..Default::default()
     };
@@ -349,15 +349,15 @@ unsafe fn menu(hwnd: HWND) {
         let line = || {
             let _ = AppendMenuW(m, MF_SEPARATOR, 0, None);
         };
-        item(m, 0, &who.as_ref().map_or("Ready for your laptop".into(), |w| format!("{w} is connected")), false);
+        item(m, 0, &who.as_ref().map_or("Ready to connect".into(), |w| format!("{w} is connected")), false);
         line();
-        item(m, 1, "Send files to the laptop...", who.is_some());
+        item(m, 1, "Send files to the connected device...", who.is_some());
         item(m, 2, "Disconnect", who.is_some());
         if let Ok(sub) = CreatePopupMenu() {
             for (i, p) in peers.iter().enumerate() {
                 item(sub, 100 + i, &p.name, true);
             }
-            let _ = AppendMenuW(m, if peers.is_empty() { MF_POPUP | MF_GRAYED } else { MF_POPUP }, sub.0 as usize, w!("Remove a paired laptop"));
+            let _ = AppendMenuW(m, if peers.is_empty() { MF_POPUP | MF_GRAYED } else { MF_POPUP }, sub.0 as usize, w!("Remove a paired device"));
         }
         line();
         item(m, 3, "Open my devices page", true);
