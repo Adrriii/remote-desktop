@@ -152,10 +152,11 @@ function setup() {
     return h('section', {}, h('h2', {}, 'Your Windows PC, on your Linux laptop'),
       h('p', { class: 'lead' }, `Open ${location.host} on the PC and on the laptop, and click Install on each. This device cannot be used with it.`));
   }
-  if (access === 'denied') {
+  if (access === 'denied' && memory.get('installed')) {
     return h('section', {}, h('h2', {}, 'Your browser is blocking the app'),
       h('p', { class: 'lead' }, 'This page has to talk to remote-desktop on this computer. Click the icon left of the address, allow access to apps on this device (or the local network), then reload.'),
-      h('button', { onclick: () => location.reload() }, 'Reload'));
+      h('div', { class: 'buttons' }, h('button', { onclick: () => location.reload() }, 'Reload'),
+        h('button', { class: 'plain', onclick: () => { memory.set('installed', ''); shown = ''; draw(); } }, 'Install again')));
   }
   if (memory.get('installed')) {
     return h('section', {}, h('h2', {}, 'remote-desktop is not running'),
@@ -174,7 +175,8 @@ function setup() {
 
 function installing() {
   const item = (title, ...rest) => h('li', {}, h('h3', {}, title), rest);
-  const allow = access === 'prompt' && h('p', {}, 'When your browser asks whether this page may reach apps on this device, choose Allow.');
+  const allow = access === 'prompt' ? h('p', {}, 'When your browser asks whether this page may reach apps on this device, choose Allow.')
+    : access === 'denied' && h('p', { class: 'trouble' }, 'Your browser blocks this page from reaching the app. Click the icon left of the address, allow access to apps on this device, then reload.');
   const cancel = h('button', { class: 'link', onclick: () => { step = 'start'; if (!data) memory.set('installed', ''); draw(); } }, 'Back');
   const steps = os === 'windows' ? [
     item('Open remote-desktop.exe', h('p', {}, 'It is in your browser’s downloads. Windows does not know this app yet: if it says it protected your PC, choose More info, then Run anyway.')),
