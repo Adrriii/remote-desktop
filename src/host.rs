@@ -22,18 +22,7 @@ use windows::core::HSTRING;
 
 const CF_UNICODETEXT: u32 = 13;
 
-pub fn log(text: &str) {
-    use std::io::Write;
-    println!("{text}");
-    let path = net::data_dir().join("log.txt");
-    if std::fs::metadata(&path).is_ok_and(|m| m.len() > 500_000) {
-        let _ = std::fs::remove_file(&path);
-    }
-    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
-        let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
-        let _ = writeln!(f, "{t} {text}");
-    }
-}
+pub use crate::net::log;
 
 pub fn dpi_aware() {
     let _ = unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
@@ -194,7 +183,7 @@ impl Machine for Pc {
 // ---------------------------------------------------------------- input
 
 /// Linux key codes to PC scan codes; 0xE000 marks extended keys. The PC applies its own layout.
-fn scancode(k: u16) -> Option<u16> {
+pub fn scancode(k: u16) -> Option<u16> {
     Some(match k {
         1..=83 | 86..=88 => k,
         89 => 0x73,
@@ -335,7 +324,7 @@ impl Drop for Clip {
     }
 }
 
-fn get_clipboard() -> Result<Option<String>> {
+pub fn get_clipboard() -> Result<Option<String>> {
     unsafe {
         if IsClipboardFormatAvailable(CF_UNICODETEXT).is_err() {
             return Ok(None);
@@ -356,7 +345,7 @@ fn get_clipboard() -> Result<Option<String>> {
     }
 }
 
-fn set_clipboard(text: &str) -> Result<()> {
+pub fn set_clipboard(text: &str) -> Result<()> {
     let wide: Vec<u16> = text.replace("\r\n", "\n").replace('\n', "\r\n").encode_utf16().chain([0]).collect();
     unsafe {
         let _c = Clip::open()?;

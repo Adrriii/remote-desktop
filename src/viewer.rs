@@ -1,120 +1,25 @@
-//! The Linux window: shows the picture and passes on input. Speaks Wayland directly, so the
-//! program needs no libraries on the viewer.
+//! The window that shows another computer and passes on input: everything that is the same on both
+//! systems. `desk` is the window itself, on Wayland or on Windows.
 //!
-//! Layers, bottom to top: background (gets all input), picture, the PC's pointer, then the
+//! Bottom to top: background (gets all input), picture, the other computer's pointer, then the
 //! sheets of the interface.
 use crate::client::{Client, notify};
-use crate::codec::{Frame, Rect};
-use crate::net::{self, both, to_host};
+use crate::codec::Rect;
+use crate::net::{self, to_host};
 use crate::stream::ALL;
 use crate::ui::{self, Action, Area, Hits, Options, Paint, Stage, Strip, area};
-use anyhow::{Context, Result};
-use rustix::event::{EventfdFlags, PollFd, PollFlags, Timespec, eventfd, poll};
-use rustix::mm::{MapFlags, ProtFlags, mmap, munmap};
+#[cfg(target_os = "linux")]
+use crate::wayland as desk;
+#[cfg(windows)]
+use crate::win as desk;
+use anyhow::Result;
 use std::fs::File;
-use std::io::{Read, Write};
-use std::os::fd::{AsFd, OwnedFd};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
 use std::time::{Duration, Instant};
-use wayland_client::globals::{GlobalListContents, registry_queue_init};
-use wayland_client::protocol::{
-    wl_buffer::{self, WlBuffer},
-    wl_compositor::WlCompositor,
-    wl_data_device::{self, WlDataDevice},
-    wl_data_device_manager::{DndAction, WlDataDeviceManager},
-    wl_data_offer::{self, WlDataOffer},
-    wl_data_source::{self, WlDataSource},
-    wl_keyboard::{self, WlKeyboard},
-    wl_pointer::{self, WlPointer},
-    wl_region::WlRegion,
-    wl_registry::{self, WlRegistry},
-    wl_seat::{self, WlSeat},
-    wl_shm::{self, WlShm},
-    wl_shm_pool::WlShmPool,
-    wl_subcompositor::WlSubcompositor,
-    wl_subsurface::WlSubsurface,
-    wl_surface::WlSurface,
-};
-use wayland_client::{Connection, Dispatch, Proxy, QueueHandle, WEnum, delegate_noop, event_created_child};
-use wayland_protocols::wp::fractional_scale::v1::client::{
-    wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1,
-    wp_fractional_scale_v1::{self, WpFractionalScaleV1},
-};
-use wayland_protocols::wp::idle_inhibit::zv1::client::{zwp_idle_inhibit_manager_v1::ZwpIdleInhibitManagerV1, zwp_idle_inhibitor_v1::ZwpIdleInhibitorV1};
-use wayland_protocols::wp::keyboard_shortcuts_inhibit::zv1::client::{
-    zwp_keyboard_shortcuts_inhibit_manager_v1::ZwpKeyboardShortcutsInhibitManagerV1, zwp_keyboard_shortcuts_inhibitor_v1::ZwpKeyboardShortcutsInhibitorV1,
-};
-use wayland_protocols::wp::pointer_constraints::zv1::client::{
-    zwp_locked_pointer_v1::{self, ZwpLockedPointerV1},
-    zwp_pointer_constraints_v1::{Lifetime, ZwpPointerConstraintsV1},
-};
-use wayland_protocols::wp::relative_pointer::zv1::client::{
-    zwp_relative_pointer_manager_v1::ZwpRelativePointerManagerV1,
-    zwp_relative_pointer_v1::{self, ZwpRelativePointerV1},
-};
-use wayland_protocols::wp::viewporter::client::{wp_viewport::WpViewport, wp_viewporter::WpViewporter};
-use wayland_protocols::xdg::decoration::zv1::client::{
-    zxdg_decoration_manager_v1::ZxdgDecorationManagerV1,
-    zxdg_toplevel_decoration_v1::{Mode, ZxdgToplevelDecorationV1},
-};
-use wayland_protocols::xdg::shell::client::{
-    xdg_surface::{self, XdgSurface},
-    xdg_toplevel::{self, ResizeEdge, XdgToplevel},
-    xdg_wm_base::{self, XdgWmBase},
-};
 
-const NAME: &str = "remote-desktop";
-const OWN_MIME: &str = "application/x-remote-desktop";
-const FILES_MIME: &str = "text/uri-list";
-const TEXT_MIMES: [&str; 3] = ["text/plain;charset=utf-8", "UTF8_STRING", "text/plain"];
-/// Which buffer a release event is about.
-#[derive(Clone, Copy)]
-enum Role {
-    Picture(u32, usize),
-    /// Used for one commit, then thrown away.
-    Once,
-}
-
-struct Buf {
-    wl: WlBuffer,
-    busy: bool,
-    /// Areas where this buffer is older than the picture.
-    stale: Vec<Rect>,
-}
-
-struct Shm {
-    generation: u32,
-    w: usize,
-    h: usize,
-    map: *mut u32,
-    bufs: Vec<Buf>,
-}
-
-impl Shm {
-    fn pixels(&mut self, i: usize) -> &mut [u32] {
-        let n = self.w * self.h;
-        assert!(i < self.bufs.len());
-        unsafe { std::slice::from_raw_parts_mut(self.map.add(i * n), n) }
-    }
-}
-
-impl Drop for Shm {
-    fn drop(&mut self) {
-        for b in &self.bufs {
-            b.wl.destroy();
-        }
-        let _ = unsafe { munmap(self.map.cast(), self.w * self.h * 4 * self.bufs.len()) };
-    }
-}
-
-struct Layer {
-    surface: WlSurface,
-    view: WpViewport,
-    place: WlSubsurface,
-}
-
+pub const NAME: &str = "remote-desktop";
 /// What a sheet shows; drawn again only when this changes.
 #[derive(Clone, PartialEq)]
 enum Look {
@@ -130,8 +35,8 @@ const OPTIONS: usize = 1;
 const NOTICE: usize = 2;
 const STAGE: usize = 3;
 
+#[derive(Default)]
 struct Sheet {
-    layer: Layer,
     /// What is on it now: content, hovered control, place and scale.
     drawn: Option<(Look, Option<Action>, Area, u32)>,
     /// In window coordinates.
@@ -140,21 +45,24 @@ struct Sheet {
 
 /// Choices kept between runs.
 #[derive(Clone, Copy, PartialEq, Debug)]
-struct Prefs {
-    full: bool,
-    fit: bool,
-    system_keys: bool,
-    free_mouse: bool,
-    keep_tabs: bool,
-    clipboard: bool,
-    sound: bool,
+pub struct Prefs {
+    pub full: bool,
+    pub fit: bool,
+    pub system_keys: bool,
+    pub free_mouse: bool,
+    pub keep_tabs: bool,
+    pub clipboard: bool,
+    pub sound: bool,
     /// Has been told how to get the tabs in full screen.
-    told: bool,
+    pub told: bool,
 }
 
 impl Prefs {
     fn all(&mut self) -> [(&'static str, &mut bool); 8] {
         [("full screen", &mut self.full), ("scale to fit", &mut self.fit), ("system keys", &mut self.system_keys), ("free mouse", &mut self.free_mouse), ("keep tabs", &mut self.keep_tabs), ("clipboard", &mut self.clipboard), ("sound", &mut self.sound), ("told", &mut self.told)]
+    }
+    pub fn load() -> Self {
+        Self::parse(&std::fs::read_to_string(prefs_file()).unwrap_or_default())
     }
     fn parse(text: &str) -> Self {
         let mut p = Prefs { full: false, fit: true, system_keys: true, free_mouse: false, keep_tabs: false, clipboard: true, sound: false, told: false };
@@ -187,66 +95,87 @@ struct Info {
 }
 
 #[derive(Clone, Copy, PartialEq)]
-enum Cursor {
+pub enum Cursor {
     Unset,
     Hidden,
     Arrow,
     Remote,
 }
 
-type Offer = (WlDataOffer, Vec<String>);
+/// Another computer's pointer, sized for this window: `px` is premultiplied.
+#[derive(Clone)]
+pub struct Image {
+    pub w: usize,
+    pub h: usize,
+    pub px: Vec<u32>,
+    pub size: (i32, i32),
+    pub hot: (i32, i32),
+}
 
-struct App {
-    client: Arc<Client>,
-    qh: QueueHandle<App>,
-    shm: WlShm,
-    surface: WlSurface,
-    viewport: WpViewport,
-    xdg: XdgSurface,
-    toplevel: XdgToplevel,
-    inhibit: Option<ZwpKeyboardShortcutsInhibitManagerV1>,
-    inhibitor: Option<ZwpKeyboardShortcutsInhibitorV1>,
-    seat: WlSeat,
-    pointer: Option<WlPointer>,
-    constraints: Option<ZwpPointerConstraintsV1>,
-    relative: Option<ZwpRelativePointerManagerV1>,
-    /// The free mouse: movements go to the PC and this desktop's pointer stays put, hidden.
-    lock: Option<(ZwpLockedPointerV1, ZwpRelativePointerV1)>,
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Edge {
+    Left,
+    Right,
+    Top,
+    Bottom,
+    TopLeft,
+    TopRight,
+    BottomLeft,
+    BottomRight,
+}
+
+/// What the window itself can be told to do.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Do {
+    Minimize,
+    Maximize(bool),
+    Full(bool),
+    Move,
+    Resize(Edge),
+}
+
+/// How a desktop answers when the mouse should go free.
+pub enum Lock {
+    Unsupported,
+    Asked,
+    Done,
+}
+
+pub struct App {
+    pub client: Arc<Client>,
+    pub desk: desk::Desk,
+    /// The free mouse is asked for: movements go to the other computer, the pointer here stays put.
+    pub lock_on: bool,
     /// The desktop has confirmed it. Until then, and whenever it takes it back, positions count.
-    locked: bool,
-    /// The hints about it were shown; once is enough, nothing should keep covering the picture.
-    hinted: (bool, bool),
+    pub locked: bool,
     /// When it was asked for, until the desktop has answered or the user was told that it did not.
     lock_asked: Option<Instant>,
+    /// The hints about it were shown; once is enough, nothing should keep covering the picture.
+    hinted: (bool, bool),
     /// Ctrl+Alt gave the mouse back; a click on the picture hands it over again.
     mouse_here: bool,
     /// Ctrl+Alt is down and nothing else was pressed since.
     armed: bool,
-    /// Movement not sent yet, in PC pixels.
+    /// Movement not sent yet, in the other computer's pixels.
     nudge: (f64, f64),
     /// Where a picture larger than the window is looked at, 0 to 1.
     look_at: (f64, f64),
-    keyboard: Option<WlKeyboard>,
-    data_manager: Option<WlDataDeviceManager>,
-    data_device: Option<WlDataDevice>,
 
-    picture: Option<Shm>,
-    picture_layer: Layer,
-    generation: u32,
-    /// Changed areas not yet handed to the compositor.
-    damage: Vec<Rect>,
-    redraw: bool,
+    /// Size of the picture that the window is ready for.
+    picture: Option<(usize, usize)>,
+    /// Changed areas not yet handed to the window.
+    pub damage: Vec<Rect>,
+    pub redraw: bool,
 
-    configured: bool,
+    pub configured: bool,
     /// Window size, scale or picture size changed.
-    relayout: bool,
-    closed: bool,
-    fullscreen: bool,
-    maximized: bool,
-    asked: (i32, i32),
-    window: (i32, i32),
+    pub relayout: bool,
+    pub closed: bool,
+    pub fullscreen: bool,
+    pub maximized: bool,
+    pub window: (i32, i32),
     /// Pixels per logical unit, in 1/120.
-    scale: u32,
+    pub scale: u32,
     /// Where the picture is in the window, in logical units.
     shown: (i32, i32, i32, i32),
     /// The part of the picture that is visible, in its own pixels.
@@ -256,7 +185,7 @@ struct App {
 
     sheets: [Sheet; 4],
     info: Info,
-    prefs: Prefs,
+    pub prefs: Prefs,
     options_open: bool,
     scroll: f32,
     options_height: f32,
@@ -264,7 +193,7 @@ struct App {
     stage_since: Instant,
     typed: String,
     /// The tabs are out over a full-screen picture.
-    controls: bool,
+    pub controls: bool,
     controls_until: Instant,
     /// Since when the pointer rests at the top edge, or is away from the tabs.
     edge_since: Option<Instant>,
@@ -272,237 +201,52 @@ struct App {
     last_press: Option<Instant>,
     note: Option<(String, Instant)>,
 
-    cursor: WlSurface,
-    cursor_view: WpViewport,
-    cursor_now: Cursor,
-    /// The PC's pointer, drawn when its own mouse is moving on this screen.
-    ghost: Layer,
+    pub cursor_now: Cursor,
+    /// The other computer's pointer is drawn, as its own mouse is moving on this screen.
     ghost_on: bool,
     shape: Option<(usize, usize, i32, i32, Vec<u32>)>,
-    enter: Option<u32>,
-    mouse: (f64, f64),
+    /// The pointer is over this window.
+    pub inside: bool,
+    pub mouse: (f64, f64),
     local_move: Instant,
     at: Option<(u16, u16)>,
-    /// Buttons held down on the PC.
+    /// Buttons held down on the other computer.
     pressed: u8,
-    pressed_here: Option<Action>,
-    wheel: (f64, f64),
-    wheel120: (i32, i32),
+    pub pressed_here: Option<Action>,
+    pub wheel: (f64, f64),
+    pub wheel120: (i32, i32),
 
-    focus: bool,
-    mods: [bool; 6],
-    repeat: (i32, i32),
-    held: Option<(u32, Instant)>,
+    pub focus: bool,
+    pub mods: [bool; 6],
+    /// Per second, and milliseconds before the first.
+    pub repeat: (i32, i32),
+    pub held: Option<(u32, Instant)>,
 
-    serial: u32,
-    offers: Vec<Offer>,
-    selection: Option<Offer>,
-    dropping: Option<Offer>,
-    source: Option<(WlDataSource, String)>,
-    to_copy: Option<String>,
-    last_clip: Arc<std::sync::Mutex<String>>,
+    pub to_copy: Option<String>,
+    /// Text that both computers have already.
+    pub last_clip: Arc<std::sync::Mutex<String>>,
 }
 
-/// Opens the PC `target`, or the one used last. `address` skips the search.
+/// Opens the computer `target`, or the one used last. `address` skips the search.
 pub fn run(target: Option<net::Id>, address: Option<String>) -> Result<()> {
     std::fs::create_dir_all(net::data_dir())?;
     // The web page talks to the agent. It starts with the desktop; this covers the first run.
-    if std::net::TcpStream::connect(("127.0.0.1", crate::agent::PORT)).is_err() {
-        let _ = crate::spawn(&["agent"]);
+    if std::net::TcpStream::connect_timeout(&([127, 0, 0, 1], crate::agent::PORT).into(), Duration::from_millis(300)).is_err() {
+        let _ = crate::spawn(&[if cfg!(windows) { "host" } else { "agent" }]);
     }
-    // A second click on the same PC must not start a second viewer.
-    let id = target.or_else(|| net::peers().first().map(|p| p.id)).unwrap_or_default();
+    // A second click on the same device must not start a second viewer.
+    let id = target.or_else(|| net::devices().first().map(|p| p.id)).unwrap_or_default();
     let name = if address.is_some() { "address".into() } else { net::hex(&id[..4]) };
     let lock = File::create(net::data_dir().join(format!("viewer-{name}.lock")))?;
-    if rustix::fs::flock(&lock, rustix::fs::FlockOperation::NonBlockingLockExclusive).is_err() {
+    if lock.try_lock().is_err() {
+        desk::raise(&name);
         return Ok(());
     }
-    show(target, address).inspect_err(|e| notify(&format!("Could not open. {e:#}")))
-}
-
-fn show(target: Option<net::Id>, address: Option<String>) -> Result<()> {
-    let bell = Arc::new(eventfd(0, EventfdFlags::NONBLOCK | EventfdFlags::CLOEXEC)?);
-    let ring = bell.clone();
-    let client = Client::new(target, Box::new(move || {
-        let _ = rustix::io::write(&*ring, &1u64.to_ne_bytes());
-    }));
-    let prefs = Prefs::parse(&std::fs::read_to_string(prefs_file()).unwrap_or_default());
-    client.audio.store(prefs.sound, Relaxed);
-
-    let conn = Connection::connect_to_env().context("It needs a Wayland session; choose one on the login screen.")?;
-    let (globals, mut queue) = registry_queue_init::<App>(&conn)?;
-    let qh = queue.handle();
-    let compositor: WlCompositor = globals.bind(&qh, 4..=5, ())?;
-    let sub: WlSubcompositor = globals.bind(&qh, 1..=1, ())?;
-    let shm: WlShm = globals.bind(&qh, 1..=1, ())?;
-    let wm: XdgWmBase = globals.bind(&qh, 1..=3, ())?;
-    let seat: WlSeat = globals.bind(&qh, 5..=8, ())?;
-    let viewporter: WpViewporter = globals.bind(&qh, 1..=1, ()).context("This desktop is too old: it lacks wp_viewporter.")?;
-    let data_manager: Option<WlDataDeviceManager> = globals.bind(&qh, 3..=3, ()).ok();
-
-    let surface = compositor.create_surface(&qh, ());
-    let viewport = viewporter.get_viewport(&surface, &qh, ());
-    if let Ok(m) = globals.bind::<WpFractionalScaleManagerV1, _, _>(&qh, 1..=1, ()) {
-        m.get_fractional_scale(&surface, &qh, ());
-    }
-    let xdg = wm.get_xdg_surface(&surface, &qh, ());
-    let toplevel = xdg.get_toplevel(&qh, ());
-    toplevel.set_app_id(NAME.into());
-    toplevel.set_title(NAME.into());
-    toplevel.set_min_size(560, 420);
-    toplevel.set_maximized();
-    if prefs.full {
-        toplevel.set_fullscreen(None);
-    }
-    // The tab strip is the title bar.
-    if let Ok(m) = globals.bind::<ZxdgDecorationManagerV1, _, _>(&qh, 1..=1, ()) {
-        m.get_toplevel_decoration(&toplevel, &qh, ()).set_mode(Mode::ClientSide);
-    }
-    // A second screen should not go dark because the viewing computer itself is not being touched.
-    if let Ok(m) = globals.bind::<ZwpIdleInhibitManagerV1, _, _>(&qh, 1..=1, ()) {
-        m.create_inhibitor(&surface, &qh, ());
-    }
-    surface.commit();
-
-    // Input goes through every layer to the window itself. Later layers are higher.
-    let nothing = compositor.create_region(&qh, ());
-    let layer = || {
-        let s = compositor.create_surface(&qh, ());
-        let place = sub.get_subsurface(&s, &surface, &qh, ());
-        place.set_desync();
-        s.set_input_region(Some(&nothing));
-        Layer { view: viewporter.get_viewport(&s, &qh, ()), surface: s, place }
-    };
-    let (picture_layer, ghost) = (layer(), layer());
-    let sheets = [(); 4].map(|_| Sheet { layer: layer(), drawn: None, hits: vec![] });
-    nothing.destroy();
-    let cursor = compositor.create_surface(&qh, ());
-
-    let now = Instant::now();
-    let mut app = App {
-        client: client.clone(),
-        qh: qh.clone(),
-        cursor_view: viewporter.get_viewport(&cursor, &qh, ()),
-        data_device: data_manager.as_ref().map(|m| m.get_data_device(&seat, &qh, ())),
-        inhibit: globals.bind(&qh, 1..=1, ()).ok(),
-        inhibitor: None,
-        constraints: globals.bind(&qh, 1..=1, ()).ok(),
-        relative: globals.bind(&qh, 1..=1, ()).ok(),
-        lock: None,
-        locked: false,
-        lock_asked: None,
-        hinted: (false, false),
-        mouse_here: false,
-        armed: false,
-        nudge: (0.0, 0.0),
-        look_at: (0.0, 0.0),
-        shm,
-        surface,
-        viewport,
-        xdg,
-        toplevel,
-        seat,
-        pointer: None,
-        keyboard: None,
-        data_manager,
-        picture: None,
-        picture_layer,
-        generation: 0,
-        damage: vec![],
-        redraw: true,
-        configured: false,
-        relayout: true,
-        closed: false,
-        fullscreen: false,
-        maximized: false,
-        asked: (0, 0),
-        window: (1280, 800),
-        scale: 120,
-        shown: (0, 0, 1, 1),
-        crop: (0, 0, 1, 1),
-        moved_crop: false,
-        sheets,
-        info: Info::default(),
-        prefs,
-        options_open: false,
-        scroll: 0.0,
-        options_height: 0.0,
-        stage: Stage::Finding(false),
-        stage_since: now,
-        typed: String::new(),
-        controls: false,
-        controls_until: now,
-        edge_since: None,
-        away_since: None,
-        last_press: None,
-        note: None,
-        cursor,
-        cursor_now: Cursor::Unset,
-        ghost,
-        ghost_on: false,
-        shape: None,
-        enter: None,
-        mouse: (-1.0, -1.0),
-        local_move: now.checked_sub(Duration::from_secs(9)).unwrap_or(now),
-        at: None,
-        pressed: 0,
-        pressed_here: None,
-        wheel: (0.0, 0.0),
-        wheel120: (0, 0),
-        focus: false,
-        mods: [false; 6],
-        repeat: (25, 500),
-        held: None,
-        serial: 0,
-        offers: vec![],
-        selection: None,
-        dropping: None,
-        source: None,
-        to_copy: None,
-        last_clip: Arc::default(),
-    };
-    std::thread::spawn(move || client.run(address));
-
-    while !app.closed {
-        queue.dispatch_pending(&mut app)?;
-        app.update()?;
-        would_block(conn.flush())?;
-        let Some(guard) = queue.prepare_read() else { continue };
-        let wait = app.next_wakeup();
-        let t = Timespec { tv_sec: wait.as_secs() as i64, tv_nsec: wait.subsec_nanos() as i64 };
-        let (wl, rung) = {
-            let fd = guard.connection_fd();
-            let mut fds = [PollFd::new(&fd, PollFlags::IN), PollFd::new(&*bell, PollFlags::IN)];
-            match poll(&mut fds, Some(&t)) {
-                Ok(_) | Err(rustix::io::Errno::INTR) => {}
-                Err(e) => return Err(e.into()),
-            }
-            (!fds[0].revents().is_empty(), !fds[1].revents().is_empty())
-        };
-        if wl {
-            would_block(guard.read().map(|_| ()))?;
-        } else {
-            drop(guard);
-        }
-        if rung {
-            let _ = rustix::io::read(&*bell, &mut [0u8; 8]);
-        }
-        app.repeat_key();
-    }
-    app.client.send(to_host::RELEASE, &[]);
-    std::thread::sleep(Duration::from_millis(50));
-    Ok(())
-}
-
-fn would_block(r: std::result::Result<(), wayland_client::backend::WaylandError>) -> Result<()> {
-    match r {
-        Err(wayland_client::backend::WaylandError::Io(e)) if e.kind() == std::io::ErrorKind::WouldBlock => Ok(()),
-        r => Ok(r?),
-    }
+    desk::show(target, address, &name).inspect_err(|e| notify(&format!("Could not open. {e:#}")))
 }
 
 /// Neighbouring tiles become one area, so the compositor gets a short list.
-fn merge(rects: &[Rect]) -> Vec<Rect> {
+pub fn merge(rects: &[Rect]) -> Vec<Rect> {
     let mut v = rects.to_vec();
     v.sort_by_key(|r| (r.y, r.h, r.x));
     let mut rows: Vec<Rect> = Vec::new();
@@ -535,27 +279,84 @@ fn digit(k: u32) -> Option<char> {
     char::from_digit(d, 10)
 }
 
-/// Local paths in a dropped `text/uri-list`.
-fn dropped_paths(list: &str) -> Vec<PathBuf> {
-    let decode = |s: &str| {
-        let (b, mut out, mut i) = (s.as_bytes(), Vec::new(), 0);
-        while i < b.len() {
-            let hex = (b[i] == b'%').then(|| s.get(i + 1..i + 3)).flatten().and_then(|h| u8::from_str_radix(h, 16).ok());
-            out.push(hex.unwrap_or(b[i]));
-            i += if hex.is_some() { 3 } else { 1 };
-        }
-        <std::ffi::OsString as std::os::unix::ffi::OsStringExt>::from_vec(out).into()
-    };
-    // "file:///path", or with the machine's name before the path.
-    list.lines().filter_map(|l| l.trim().strip_prefix("file://")).filter_map(|l| l.find('/').map(|i| decode(&l[i..]))).collect()
-}
-
 impl App {
-    fn live(&self) -> bool {
+    pub fn new(client: Arc<Client>, desk: desk::Desk, prefs: Prefs) -> Self {
+        client.audio.store(prefs.sound, Relaxed);
+        let now = Instant::now();
+        App {
+            client,
+            desk,
+            lock_on: false,
+            locked: false,
+            lock_asked: None,
+            hinted: (false, false),
+            mouse_here: false,
+            armed: false,
+            nudge: (0.0, 0.0),
+            look_at: (0.0, 0.0),
+            picture: None,
+            damage: vec![],
+            redraw: true,
+            configured: false,
+            relayout: true,
+            closed: false,
+            fullscreen: false,
+            maximized: false,
+            window: (1280, 800),
+            scale: 120,
+            shown: (0, 0, 1, 1),
+            crop: (0, 0, 1, 1),
+            moved_crop: false,
+            sheets: Default::default(),
+            info: Info::default(),
+            prefs,
+            options_open: false,
+            scroll: 0.0,
+            options_height: 0.0,
+            stage: Stage::Finding(false),
+            stage_since: now,
+            typed: String::new(),
+            controls: false,
+            controls_until: now,
+            edge_since: None,
+            away_since: None,
+            last_press: None,
+            note: None,
+            cursor_now: Cursor::Unset,
+            ghost_on: false,
+            shape: None,
+            inside: false,
+            mouse: (-1.0, -1.0),
+            local_move: now.checked_sub(Duration::from_secs(9)).unwrap_or(now),
+            at: None,
+            pressed: 0,
+            pressed_here: None,
+            wheel: (0.0, 0.0),
+            wheel120: (0, 0),
+            focus: false,
+            mods: [false; 6],
+            repeat: (25, 500),
+            held: None,
+            to_copy: None,
+            last_clip: Arc::default(),
+        }
+    }
+
+    pub fn live(&self) -> bool {
         self.stage == Stage::Live
     }
 
-    fn next_wakeup(&self) -> Duration {
+    /// Whether a copied text should go to the other computer, and marks it as sent.
+    pub fn is_news(last: &std::sync::Mutex<String>, text: &str) -> bool {
+        let mut last = last.lock().unwrap();
+        let new = !text.is_empty() && *last != text;
+        if new {
+            *last = text.into();
+        }
+        new
+    }
+
+    pub fn next_wakeup(&self) -> Duration {
         let now = Instant::now();
         let mut t = Duration::from_millis(match (&self.stage, self.controls || self.edge_since.is_some()) {
             (s, _) if s.moves() => 33,
@@ -572,12 +373,16 @@ impl App {
         t
     }
 
-    fn say(&mut self, text: impl Into<String>, secs: u64) {
+    pub fn say(&mut self, text: impl Into<String>, secs: u64) {
         self.note = Some((text.into(), Instant::now() + Duration::from_secs(secs)));
     }
 
+    pub fn unsay(&mut self) {
+        self.note = None;
+    }
+
     /// Brings window, pointer and clipboard in line with what arrived from the PC.
-    fn update(&mut self) -> Result<()> {
+    pub fn update(&mut self) -> Result<()> {
         let client = self.client.clone();
         let mut v = client.view.lock().unwrap();
         self.damage.append(&mut v.damage);
@@ -615,10 +420,9 @@ impl App {
             self.to_copy = Some(t);
         }
         if self.configured {
-            if v.seen && self.picture.as_ref().is_none_or(|p| (p.w, p.h) != (v.frame.w, v.frame.h)) {
-                self.generation += 1;
-                self.picture = None;
-                self.picture = Some(self.make_buffers(v.frame.w, v.frame.h)?);
+            if v.seen && self.picture != Some((v.frame.w, v.frame.h)) {
+                self.desk.picture(v.frame.w, v.frame.h)?;
+                self.picture = Some((v.frame.w, v.frame.h));
                 self.relayout = true;
             }
             if std::mem::take(&mut self.relayout) {
@@ -633,15 +437,10 @@ impl App {
             if on && self.locked {
                 self.follow(x as f64 / v.frame.w as f64, y as f64 / v.frame.h as f64);
             }
-            let moved_here = !self.locked && self.enter.is_some() && self.local_move.elapsed() < Duration::from_millis(400);
+            let moved_here = !self.locked && self.inside && self.local_move.elapsed() < Duration::from_millis(400);
             self.place_ghost(on && !moved_here && self.live(), x, y);
         }
-        // Acknowledged once handed to the compositor: a slow display slows the PC, not the picture.
-        if self.damage.is_empty() || !self.configured {
-            if let Some(id) = v.ack.take() {
-                client.send(to_host::ACK, &id.to_le_bytes());
-            }
-        }
+        let ack = if self.damage.is_empty() || !self.configured { v.ack.take() } else { None };
         drop(v);
         if self.configured {
             for i in 0..self.sheets.len() {
@@ -649,9 +448,15 @@ impl App {
             }
         }
         self.set_cursor();
+        self.desk.finish()?;
+        // Acknowledged once handed over: a slow display here slows the other computer, not the picture.
+        if let Some(id) = ack {
+            client.send(to_host::ACK, &id.to_le_bytes());
+        }
         if self.focus {
             if let Some(t) = self.to_copy.take() {
-                self.offer_text(t);
+                *self.last_clip.lock().unwrap() = t.clone();
+                self.desk.copy(t);
             }
         }
         Ok(())
@@ -675,7 +480,7 @@ impl App {
     }
 
     /// Once ever: nothing should lie over the picture in full screen.
-    fn tell_about_tabs(&mut self) {
+    pub fn tell_about_tabs(&mut self) {
         if self.live() && self.fullscreen && !self.prefs.keep_tabs && !self.prefs.told {
             self.prefs.told = true;
             self.save_prefs();
@@ -689,13 +494,13 @@ impl App {
         let now = Instant::now();
         let y = self.mouse.1;
         let hidden = self.fullscreen && self.live() && !self.controls;
-        let rests = hidden && self.enter.is_some() && !self.locked && self.pressed == 0 && y < 2.0 && !self.prefs.keep_tabs;
+        let rests = hidden && self.inside && !self.locked && self.pressed == 0 && y < 2.0 && !self.prefs.keep_tabs;
         self.edge_since = rests.then(|| self.edge_since.unwrap_or(now));
         if self.edge_since.is_some_and(|t| now - t > Duration::from_millis(350)) {
             (self.controls, self.edge_since, self.away_since) = (true, None, None);
         }
         if self.controls {
-            let near = self.options_open || self.enter.is_some() && y < ui::STRIP_HEIGHT as f64 + 32.0;
+            let near = self.options_open || self.inside && y < ui::STRIP_HEIGHT as f64 + 32.0;
             self.away_since = (!near).then(|| self.away_since.unwrap_or(now));
             if now > self.controls_until && self.away_since.is_some_and(|t| now - t > Duration::from_millis(600)) {
                 self.controls = false;
@@ -707,17 +512,12 @@ impl App {
 
     /// Sizes the window and puts the picture in it: pixel for pixel when it matches the panel,
     /// else as large as fits.
-    fn layout(&mut self) -> Result<()> {
-        if self.asked.0 > 0 && self.asked.1 > 0 {
-            self.window = self.asked;
-        }
-        let (ww, wh) = self.window;
-        self.attach_once(&self.surface, &self.viewport, 1, 1, &[0xff00_0000 | ui::INK], (ww, wh))?;
-        self.xdg.set_window_geometry(0, 0, ww, wh);
+    pub fn layout(&mut self) -> Result<()> {
+        self.desk.size(self.window, self.scale)?;
         self.place_picture();
         self.redraw = true;
         self.shape_changed();
-        self.surface.commit();
+        self.desk.commit();
         Ok(())
     }
 
@@ -727,7 +527,7 @@ impl App {
     }
 
     fn place_picture(&mut self) {
-        let Some((w, h)) = self.picture.as_ref().map(|p| (p.w, p.h)) else { return };
+        let Some((w, h)) = self.picture else { return };
         let (top, k) = (self.top(), self.scale as f64 / 120.0);
         let (aw, ah) = (self.window.0, (self.window.1 - top).max(1));
         let before = self.crop;
@@ -752,55 +552,20 @@ impl App {
             self.crop = (cx, cy, cw, ch);
             self.shown = (x, top + y, sw, sh);
         }
-        self.picture_layer.place.set_position(self.shown.0, self.shown.1);
+        self.desk.place_picture(self.shown);
         self.moved_crop |= self.crop != before;
     }
 
-    fn present(&mut self, f: &Frame) {
-        let whole = Rect { x: 0, y: 0, w: f.w, h: f.h };
+    fn present(&mut self, f: &crate::codec::Frame) {
         if self.redraw {
-            self.damage = vec![whole];
+            self.damage = vec![Rect { x: 0, y: 0, w: f.w, h: f.h }];
         }
-        let (cx, cy, cw, ch) = self.crop;
-        let (view, size) = (&self.picture_layer.view, (self.shown.2, self.shown.3));
-        view.set_source(cx as f64, cy as f64, cw as f64, ch as f64);
-        view.set_destination(size.0, size.1);
         self.moved_crop = false;
-        let damage = merge(&std::mem::take(&mut self.damage));
-        if damage.is_empty() {
-            return self.picture_layer.surface.commit();
+        self.damage = merge(&std::mem::take(&mut self.damage));
+        if self.desk.present(f, &self.damage, self.crop, self.shown) {
+            self.damage.clear();
+            self.redraw = false;
         }
-        let Some(p) = self.picture.as_mut() else { return };
-        for b in &mut p.bufs {
-            b.stale.extend_from_slice(&damage);
-            if b.stale.len() > 400 {
-                b.stale = vec![whole];
-            }
-        }
-        let Some(i) = p.bufs.iter().position(|b| !b.busy) else {
-            // All three are with the compositor; a release event brings us back here.
-            self.damage = damage;
-            for b in &mut p.bufs {
-                b.stale = merge(&b.stale);
-            }
-            return;
-        };
-        let stale = std::mem::take(&mut p.bufs[i].stale);
-        let px = p.pixels(i);
-        for r in merge(&stale) {
-            for y in r.y..r.y + r.h {
-                let a = y * f.w + r.x;
-                px[a..a + r.w].copy_from_slice(&f.px[a..a + r.w]);
-            }
-        }
-        p.bufs[i].busy = true;
-        let s = &self.picture_layer.surface;
-        s.attach(Some(&p.bufs[i].wl), 0, 0);
-        for r in &damage {
-            s.damage_buffer(r.x as i32, r.y as i32, r.w as i32, r.h as i32);
-        }
-        s.commit();
-        self.redraw = false;
     }
 
     /// What sheet `i` should show now, and where.
@@ -863,11 +628,11 @@ impl App {
         let Some((look, place)) = self.wanted(i) else {
             if self.sheets[i].drawn.take().is_some() {
                 self.sheets[i].hits.clear();
-                self.clear(&self.sheets[i].layer);
+                self.desk.clear_sheet(i);
             }
             return Ok(());
         };
-        let hover = self.under_pointer().filter(|(s, _)| *s == i && self.enter.is_some() && self.pressed == 0).map(|(_, a)| a);
+        let hover = self.under_pointer().filter(|(s, _)| *s == i && self.inside && self.pressed == 0).map(|(_, a)| a);
         let want = Some((look, hover, place, self.scale));
         if self.sheets[i].drawn == want {
             return Ok(());
@@ -892,67 +657,10 @@ impl App {
         for (a, _) in &mut hits {
             (a.x, a.y) = (a.x + place.x, a.y + place.y);
         }
-        let l = &self.sheets[i].layer;
         let moved = self.sheets[i].drawn.as_ref().is_none_or(|(.., a, _)| (a.x, a.y) != (place.x, place.y));
-        if moved {
-            l.place.set_position(place.x as i32, place.y as i32);
-        }
-        self.attach_once(&l.surface, &l.view, p.w, p.h, &p.px, (place.w as i32, (place.h + extra) as i32))?;
-        l.surface.commit();
-        if moved {
-            // Places take effect with the window's own commit.
-            self.surface.commit();
-        }
+        self.desk.draw_sheet(i, area(place.x, place.y, place.w, place.h + extra), moved, p)?;
         (self.sheets[i].drawn, self.sheets[i].hits) = (want, hits);
         Ok(())
-    }
-
-    /// Leaves one see-through pixel. Some desktops do not redraw what was below a layer that is
-    /// taken away, but all of them do when it shrinks.
-    fn clear(&self, l: &Layer) {
-        if let Err(e) = self.attach_once(&l.surface, &l.view, 1, 1, &[0], (1, 1)) {
-            eprintln!("{e:#}");
-        }
-        l.surface.commit();
-    }
-
-    /// Hands pixels to a surface in a buffer of their own, shown at `size` logical units.
-    fn attach_once(&self, s: &WlSurface, v: &WpViewport, w: usize, h: usize, px: &[u32], size: (i32, i32)) -> Result<()> {
-        let bytes = w * h * 4;
-        let (fd, map) = self.map(bytes)?;
-        unsafe {
-            map.copy_from_nonoverlapping(px[..w * h].as_ptr(), w * h);
-            let _ = munmap(map.cast(), bytes);
-        }
-        let pool = self.shm.create_pool(fd.as_fd(), bytes as i32, &self.qh, ());
-        let b = pool.create_buffer(0, w as i32, h as i32, (w * 4) as i32, wl_shm::Format::Argb8888, &self.qh, Role::Once);
-        pool.destroy();
-        s.attach(Some(&b), 0, 0);
-        s.damage_buffer(0, 0, w as i32, h as i32);
-        v.set_destination(size.0, size.1);
-        Ok(())
-    }
-
-    fn map(&self, bytes: usize) -> Result<(OwnedFd, *mut u32)> {
-        let fd = rustix::fs::memfd_create(NAME, rustix::fs::MemfdFlags::CLOEXEC)?;
-        rustix::fs::ftruncate(&fd, bytes as u64)?;
-        let p = unsafe { mmap(std::ptr::null_mut(), bytes, ProtFlags::READ | ProtFlags::WRITE, MapFlags::SHARED, &fd, 0)? };
-        Ok((fd, p.cast()))
-    }
-
-    fn make_buffers(&self, w: usize, h: usize) -> Result<Shm> {
-        let one = w * h * 4;
-        let (fd, map) = self.map(one * 3)?;
-        let pool = self.shm.create_pool(fd.as_fd(), (one * 3) as i32, &self.qh, ());
-        let bufs = (0..3)
-            .map(|i| Buf {
-                wl: pool.create_buffer((one * i) as i32, w as i32, h as i32, (w * 4) as i32, wl_shm::Format::Xrgb8888, &self.qh, Role::Picture(self.generation, i)),
-                busy: false,
-                stale: vec![Rect { x: 0, y: 0, w, h }],
-            })
-            .collect();
-        pool.destroy();
-        Ok(Shm { generation: self.generation, w, h, map, bufs })
     }
 
     // ------------------------------------------------------------ pointer
@@ -962,12 +670,11 @@ impl App {
         self.shown.2 as f64 / self.crop.2.max(1) as f64
     }
 
-    /// Draws the PC's pointer image on a surface; returns its hot spot.
-    fn draw_shape(&self, s: &WlSurface, v: &WpViewport) -> Option<(i32, i32)> {
+    /// The other computer's pointer as it should look here.
+    fn image(&self) -> Option<Image> {
         let (w, h, hx, hy, px) = self.shape.as_ref()?;
         let k = self.ratio();
-        let size = (((*w as f64 * k).round() as i32).max(1), ((*h as f64 * k).round() as i32).max(1));
-        let premultiplied: Vec<u32> = px
+        let px = px
             .iter()
             .map(|&p| {
                 let a = p >> 24;
@@ -975,14 +682,15 @@ impl App {
                 a << 24 | c(16) | c(8) | c(0)
             })
             .collect();
-        self.attach_once(s, v, *w, *h, &premultiplied, size).ok()?;
-        s.commit();
-        Some(((*hx as f64 * k).round() as i32, (*hy as f64 * k).round() as i32))
+        let size = (((*w as f64 * k).round() as i32).max(1), ((*h as f64 * k).round() as i32).max(1));
+        Some(Image { w: *w, h: *h, px, size, hot: ((*hx as f64 * k).round() as i32, (*hy as f64 * k).round() as i32) })
     }
 
     fn shape_changed(&mut self) {
         if self.ghost_on {
-            self.draw_shape(&self.ghost.surface, &self.ghost.view);
+            if let Some(i) = self.image() {
+                self.desk.draw_ghost(i);
+            }
         }
         if self.cursor_now == Cursor::Remote {
             self.cursor_now = Cursor::Unset;
@@ -990,12 +698,14 @@ impl App {
     }
 
     /// Whether the pointer is on the interface rather than on the picture.
-    fn over_interface(&self) -> bool {
+    pub fn over_interface(&self) -> bool {
         !self.live() || !self.locked && self.pressed == 0 && self.sheet_at(self.mouse.0 as f32, self.mouse.1 as f32).is_some()
     }
 
     fn set_cursor(&mut self) {
-        let (Some(serial), Some(p)) = (self.enter, self.pointer.clone()) else { return };
+        if !self.inside {
+            return;
+        }
         let want = match () {
             _ if self.over_interface() || self.shape.is_none() || self.edge().is_some() => Cursor::Arrow,
             _ if self.ghost_on || self.locked => Cursor::Hidden,
@@ -1004,21 +714,8 @@ impl App {
         if want == self.cursor_now {
             return;
         }
-        let hot = match want {
-            Cursor::Remote => self.draw_shape(&self.cursor, &self.cursor_view),
-            Cursor::Arrow => {
-                let mut a = Paint::new(16.0, 24.0, self.scale as f32 / 120.0);
-                ui::arrow(&mut a);
-                let r = self.attach_once(&self.cursor, &self.cursor_view, a.w, a.h, &a.px, (16, 24));
-                self.cursor.commit();
-                r.ok().map(|_| (1, 1))
-            }
-            _ => None,
-        };
-        match hot {
-            Some((x, y)) => p.set_cursor(serial, Some(&self.cursor), x, y),
-            None => p.set_cursor(serial, None, 0, 0),
-        }
+        let image = if want == Cursor::Remote { self.image() } else { None };
+        self.desk.set_cursor(want, image, self.scale);
         self.cursor_now = want;
     }
 
@@ -1033,17 +730,18 @@ impl App {
         if gx < 0 || gy < 0 || gx >= self.shown.2 || gy >= self.shown.3 {
             return self.ghost_off();
         }
-        self.ghost.place.set_position(self.shown.0 + gx, self.shown.1 + gy);
+        self.desk.move_ghost(self.shown.0 + gx, self.shown.1 + gy);
         if !std::mem::replace(&mut self.ghost_on, true) {
-            self.draw_shape(&self.ghost.surface, &self.ghost.view);
+            if let Some(i) = self.image() {
+                self.desk.draw_ghost(i);
+            }
         }
-        // The position takes effect with the window's next commit.
-        self.surface.commit();
+        self.desk.commit();
     }
 
     fn ghost_off(&mut self) {
         if std::mem::replace(&mut self.ghost_on, false) {
-            self.clear(&self.ghost);
+            self.desk.hide_ghost();
         }
     }
 
@@ -1053,33 +751,56 @@ impl App {
         if !self.prefs.fit {
             self.place_picture();
             if self.moved_crop {
-                self.surface.commit();
+                self.desk.commit();
             }
         }
     }
 
     /// Hands the mouse to the PC or takes it back, as the option and the situation ask.
     fn update_lock(&mut self) {
-        let want = self.prefs.free_mouse && self.live() && !self.mouse_here && !self.options_open && self.focus && self.enter.is_some() && (self.lock.is_some() || !self.over_interface() && self.edge().is_none());
-        if want && self.lock.is_none() {
-            let (Some(c), Some(r), Some(p)) = (&self.constraints, &self.relative, &self.pointer) else {
-                self.prefs.free_mouse = false;
-                return self.say("This desktop does not support the free mouse", 4);
-            };
-            self.lock = Some((c.lock_pointer(&self.surface, p, None, Lifetime::Persistent, &self.qh, ()), r.get_relative_pointer(p, &self.qh, ())));
-            self.lock_asked = Some(Instant::now());
-            self.surface.commit();
+        let want = self.prefs.free_mouse && self.live() && !self.mouse_here && !self.options_open && self.focus && self.inside && (self.lock_on || !self.over_interface() && self.edge().is_none());
+        if want && !self.lock_on {
+            match self.desk.lock() {
+                Lock::Unsupported => {
+                    self.prefs.free_mouse = false;
+                    self.say("This desktop does not support the free mouse", 4);
+                }
+                Lock::Asked => (self.lock_on, self.lock_asked) = (true, Some(Instant::now())),
+                Lock::Done => {
+                    self.lock_on = true;
+                    self.set_free();
+                }
+            }
         } else if want && self.lock_asked.is_some_and(|t| t.elapsed() > Duration::from_millis(1500)) {
             self.lock_asked = None;
             self.say("This desktop does not let the mouse go free", 4);
-        } else if !want {
-            if let Some((lock, relative)) = self.lock.take() {
-                lock.destroy();
-                relative.destroy();
-                (self.locked, self.lock_asked) = (false, None);
-                self.nudge = (0.0, 0.0);
-                self.surface.commit();
-            }
+        } else if !want && self.lock_on {
+            self.end_lock();
+        }
+    }
+
+    pub fn end_lock(&mut self) {
+        if std::mem::take(&mut self.lock_on) {
+            self.desk.unlock();
+        }
+        (self.locked, self.lock_asked, self.nudge) = (false, None, (0.0, 0.0));
+    }
+
+    /// The desktop lets go of the pointer: from here on its movements count, not its place.
+    pub fn set_free(&mut self) {
+        (self.locked, self.lock_asked) = (true, None);
+        self.controls = false;
+        self.nudge = (0.0, 0.0);
+        if !std::mem::replace(&mut self.hinted.0, true) {
+            self.say("Ctrl+Alt brings the mouse back here", 3);
+        }
+    }
+
+    /// The free mouse moved, in logical units.
+    pub fn moved_by(&mut self, dx: f64, dy: f64) {
+        if self.locked {
+            let k = self.ratio().max(0.01);
+            self.nudge = (self.nudge.0 + dx / k, self.nudge.1 + dy / k);
         }
     }
 
@@ -1091,7 +812,7 @@ impl App {
         }
     }
 
-    fn moved(&mut self, x: f64, y: f64) {
+    pub fn moved(&mut self, x: f64, y: f64) {
         if self.locked {
             return;
         }
@@ -1111,7 +832,7 @@ impl App {
         self.ghost_off();
     }
 
-    fn pointer_frame(&mut self) {
+    pub fn pointer_frame(&mut self) {
         self.send_nudge();
         if let Some((x, y)) = self.at.take() {
             self.client.send(to_host::MOVE, &[x.to_le_bytes(), y.to_le_bytes()].concat());
@@ -1136,32 +857,35 @@ impl App {
     }
 
     /// The window edge under the pointer, on desktops that leave resizing to the program.
-    fn edge(&self) -> Option<ResizeEdge> {
+    fn edge(&self) -> Option<Edge> {
+        self.edge_at(self.mouse.0, self.mouse.1)
+    }
+
+    pub fn edge_at(&self, x: f64, y: f64) -> Option<Edge> {
         if self.fullscreen || self.maximized || self.pressed > 0 {
             return None;
         }
-        let ((x, y), (w, h)) = (self.mouse, self.window);
+        let (w, h) = self.window;
         let (l, r, t, b) = (x < 6.0, x > w as f64 - 6.0, y < 4.0, y > h as f64 - 6.0);
         Some(match (l, r, t, b) {
-            (true, _, true, _) => ResizeEdge::TopLeft,
-            (_, true, true, _) => ResizeEdge::TopRight,
-            (true, _, _, true) => ResizeEdge::BottomLeft,
-            (_, true, _, true) => ResizeEdge::BottomRight,
-            (true, ..) => ResizeEdge::Left,
-            (_, true, ..) => ResizeEdge::Right,
-            (_, _, true, _) => ResizeEdge::Top,
-            (_, _, _, true) => ResizeEdge::Bottom,
+            (true, _, true, _) => Edge::TopLeft,
+            (_, true, true, _) => Edge::TopRight,
+            (true, _, _, true) => Edge::BottomLeft,
+            (_, true, _, true) => Edge::BottomRight,
+            (true, ..) => Edge::Left,
+            (_, true, ..) => Edge::Right,
+            (_, _, true, _) => Edge::Top,
+            (_, _, _, true) => Edge::Bottom,
             _ => return None,
         })
     }
 
-    fn button(&mut self, serial: u32, b: u8, down: bool) {
-        self.serial = serial;
+    pub fn button(&mut self, b: u8, down: bool) {
         self.armed = false;
         self.pointer_frame();
         if down && b == 0 {
             if let Some(e) = self.edge() {
-                self.toplevel.resize(&self.seat, serial, e);
+                self.desk.window(Do::Resize(e));
                 return;
             }
         }
@@ -1180,7 +904,7 @@ impl App {
                         self.last_press = None;
                         self.act(Action::Maximize);
                     } else {
-                        self.toplevel._move(&self.seat, serial);
+                        self.desk.window(Do::Move);
                     }
                 }
             } else if let Some(a) = self.pressed_here.take().filter(|a| on == Some(*a)) {
@@ -1204,17 +928,15 @@ impl App {
                 self.client.send(to_host::PICK, &[]);
                 self.say("Choose the files in the window that opens on the PC", 4);
             }
-            Action::Minimize => self.toplevel.set_minimized(),
-            Action::Maximize => {
-                if self.maximized { self.toplevel.unset_maximized() } else { self.toplevel.set_maximized() }
-            }
+            Action::Minimize => self.desk.window(Do::Minimize),
+            Action::Maximize => self.desk.window(Do::Maximize(!self.maximized)),
             Action::Options => {
                 self.options_open = !self.options_open;
                 self.scroll = 0.0;
             }
             Action::Full => {
                 self.prefs.full = !self.fullscreen;
-                if self.prefs.full { self.toplevel.set_fullscreen(None) } else { self.toplevel.unset_fullscreen() }
+                self.desk.window(Do::Full(self.prefs.full));
                 self.options_open = false;
                 self.save_prefs();
             }
@@ -1272,33 +994,20 @@ impl App {
     /// Asks with the desktop's own file window.
     fn choose_files(&mut self) {
         let client = self.client.clone();
-        std::thread::spawn(move || {
-            let tools: [(&str, &[&str]); 2] = [
-                ("zenity", &["--file-selection", "--multiple", "--separator=\n", "--title=Send to the PC"]),
-                ("kdialog", &["--getopenfilename", "--multiple", "--separate-output", "--title", "Send to the PC", "."]),
-            ];
-            match tools.iter().find_map(|(t, a)| std::process::Command::new(t).args(*a).output().ok()) {
-                Some(o) => client.drop_files(String::from_utf8_lossy(&o.stdout).lines().filter(|l| !l.is_empty()).map(Into::into).collect()),
-                None => client.note("Drop files on the picture to send them".into()),
-            }
+        std::thread::spawn(move || match desk::choose_files("Send files to the other computer") {
+            Some(f) => client.drop_files(f.into_iter().map(Into::into).collect()),
+            None => client.note("Drop files on the picture to send them".into()),
         });
     }
 
     // ------------------------------------------------------------ keyboard
 
     /// System shortcuts go to the PC only in full screen, where nothing of this desktop is in view.
-    fn grab_shortcuts(&mut self) {
-        let on = self.fullscreen && self.live() && self.prefs.system_keys;
-        if on && self.inhibitor.is_none() {
-            self.inhibitor = self.inhibit.as_ref().map(|m| m.inhibit_shortcuts(&self.surface, &self.seat, &self.qh, ()));
-        } else if !on {
-            if let Some(i) = self.inhibitor.take() {
-                i.destroy();
-            }
-        }
+    pub fn grab_shortcuts(&mut self) {
+        self.desk.grab_keys(self.fullscreen && self.live() && self.prefs.system_keys);
     }
 
-    fn key(&mut self, k: u32, down: bool) {
+    pub fn key(&mut self, k: u32, down: bool) {
         // Left and right Ctrl, Alt, Shift.
         let m = [29, 97, 56, 100, 42, 54].iter().position(|&c| c == k);
         if let Some(i) = m {
@@ -1388,7 +1097,7 @@ impl App {
         }
     }
 
-    fn repeat_key(&mut self) {
+    pub fn repeat_key(&mut self) {
         if let Some((k, at)) = self.held {
             let now = Instant::now();
             if now >= at {
@@ -1398,364 +1107,11 @@ impl App {
         }
     }
 
-    // ------------------------------------------------------------ clipboard and dropped files
-
-    /// Puts text copied on the PC on the viewer's clipboard.
-    fn offer_text(&mut self, text: String) {
-        let (Some(m), Some(d)) = (&self.data_manager, &self.data_device) else { return };
-        *self.last_clip.lock().unwrap() = text.clone();
-        let s = m.create_data_source(&self.qh, ());
-        for t in TEXT_MIMES {
-            s.offer(t.into());
-        }
-        s.offer(OWN_MIME.into());
-        d.set_selection(Some(&s), self.serial);
-        self.source = Some((s, text));
-    }
-
-    fn take_offer(&mut self, id: &WlDataOffer) -> Option<Offer> {
-        let i = self.offers.iter().position(|(o, _)| o.id() == id.id())?;
-        Some(self.offers.swap_remove(i))
-    }
-
-    fn receive(&self, offer: &WlDataOffer, mime: &str, conn: &Connection) -> Option<OwnedFd> {
-        let (r, w) = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC).ok()?;
-        offer.receive(mime.to_string(), w.as_fd());
-        let _ = conn.flush();
-        Some(r)
-    }
-
-    /// Text copied on the viewer goes to the PC.
-    fn send_selection(&mut self, conn: &Connection) {
-        let Some((offer, mimes)) = &self.selection else { return };
-        // Password managers mark what should not leave the machine.
-        if !self.prefs.clipboard || self.to_copy.is_some() || mimes.iter().any(|m| m == OWN_MIME || m == "x-kde-passwordManagerHint") {
-            return;
-        }
-        let Some(mime) = TEXT_MIMES.iter().find(|t| mimes.iter().any(|m| m == *t)) else { return };
-        let Some(r) = self.receive(offer, mime, conn) else { return };
-        let (client, last) = (self.client.clone(), self.last_clip.clone());
-        std::thread::spawn(move || {
-            let mut b = Vec::new();
-            if File::from(r).take(4 << 20).read_to_end(&mut b).is_ok() && !b.is_empty() {
-                let t = String::from_utf8_lossy(&b).into_owned();
-                let mut last = last.lock().unwrap();
-                if *last != t {
-                    client.send(both::CLIPBOARD, t.as_bytes());
-                    *last = t;
-                }
-            }
-        });
-    }
-
-    /// Files dropped on the picture go to the PC's Downloads folder.
-    fn receive_files(&mut self, conn: &Connection) {
-        let Some((offer, _)) = self.dropping.take() else { return };
-        self.note = None;
-        let Some(r) = self.receive(&offer, FILES_MIME, conn) else { return offer.destroy() };
-        let (client, conn) = (self.client.clone(), conn.clone());
-        std::thread::spawn(move || {
-            let mut b = String::new();
-            let _ = File::from(r).take(1 << 20).read_to_string(&mut b);
-            offer.finish();
-            offer.destroy();
-            let _ = conn.flush();
-            client.drop_files(dropped_paths(&b));
-        });
-    }
 }
-
-// ---------------------------------------------------------------- Wayland events
-
-impl Dispatch<WlRegistry, GlobalListContents> for App {
-    fn event(_: &mut Self, _: &WlRegistry, _: wl_registry::Event, _: &GlobalListContents, _: &Connection, _: &QueueHandle<Self>) {}
-}
-
-impl Dispatch<XdgWmBase, ()> for App {
-    fn event(_: &mut Self, wm: &XdgWmBase, e: xdg_wm_base::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
-        if let xdg_wm_base::Event::Ping { serial } = e {
-            wm.pong(serial);
-        }
-    }
-}
-
-impl Dispatch<XdgSurface, ()> for App {
-    fn event(a: &mut Self, s: &XdgSurface, e: xdg_surface::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
-        if let xdg_surface::Event::Configure { serial } = e {
-            s.ack_configure(serial);
-            a.configured = true;
-            a.relayout = true;
-        }
-    }
-}
-
-impl Dispatch<XdgToplevel, ()> for App {
-    fn event(a: &mut Self, _: &XdgToplevel, e: xdg_toplevel::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
-        match e {
-            xdg_toplevel::Event::Configure { width, height, states } => {
-                let has = |s: xdg_toplevel::State| states.chunks_exact(4).any(|b| u32::from_ne_bytes([b[0], b[1], b[2], b[3]]) == s as u32);
-                let full = has(xdg_toplevel::State::Fullscreen);
-                let maximized = has(xdg_toplevel::State::Maximized);
-                a.asked = (width, height);
-                if width == 0 && (a.fullscreen != full || a.maximized != maximized) {
-                    // Left to us: something that fits any screen.
-                    a.window = (1280, 800);
-                }
-                a.maximized = maximized;
-                if std::mem::replace(&mut a.fullscreen, full) != full {
-                    a.controls = false;
-                    a.grab_shortcuts();
-                    a.tell_about_tabs();
-                }
-            }
-            xdg_toplevel::Event::Close => a.closed = true,
-            _ => {}
-        }
-    }
-}
-
-impl Dispatch<WpFractionalScaleV1, ()> for App {
-    fn event(a: &mut Self, _: &WpFractionalScaleV1, e: wp_fractional_scale_v1::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
-        if let wp_fractional_scale_v1::Event::PreferredScale { scale } = e {
-            a.scale = scale.max(1);
-            a.relayout = true;
-            a.cursor_now = Cursor::Unset;
-        }
-    }
-}
-
-impl Dispatch<WlBuffer, Role> for App {
-    fn event(a: &mut Self, b: &WlBuffer, e: wl_buffer::Event, role: &Role, _: &Connection, _: &QueueHandle<Self>) {
-        if let wl_buffer::Event::Release = e {
-            match *role {
-                Role::Picture(g, i) => {
-                    if let Some(p) = a.picture.as_mut().filter(|p| p.generation == g) {
-                        p.bufs[i].busy = false;
-                    }
-                }
-                Role::Once => b.destroy(),
-            }
-        }
-    }
-}
-
-impl Dispatch<WlSeat, ()> for App {
-    fn event(a: &mut Self, s: &WlSeat, e: wl_seat::Event, _: &(), _: &Connection, qh: &QueueHandle<Self>) {
-        if let wl_seat::Event::Capabilities { capabilities: WEnum::Value(c) } = e {
-            // Docks and Bluetooth mice come and go.
-            match (c.contains(wl_seat::Capability::Pointer), &a.pointer) {
-                (true, None) => a.pointer = Some(s.get_pointer(qh, ())),
-                (false, Some(p)) => {
-                    if let Some((lock, relative)) = a.lock.take() {
-                        lock.destroy();
-                        relative.destroy();
-                        a.locked = false;
-                    }
-                    p.release();
-                    (a.pointer, a.enter) = (None, None);
-                }
-                _ => {}
-            }
-            match (c.contains(wl_seat::Capability::Keyboard), &a.keyboard) {
-                (true, None) => a.keyboard = Some(s.get_keyboard(qh, ())),
-                (false, Some(k)) => {
-                    k.release();
-                    (a.keyboard, a.focus, a.held) = (None, false, None);
-                }
-                _ => {}
-            }
-        }
-    }
-}
-
-impl Dispatch<WlPointer, ()> for App {
-    fn event(a: &mut Self, _: &WlPointer, e: wl_pointer::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
-        use wl_pointer::{Axis, ButtonState, Event};
-        match e {
-            Event::Enter { serial, surface_x, surface_y, .. } => {
-                a.enter = Some(serial);
-                a.cursor_now = Cursor::Unset;
-                a.moved(surface_x, surface_y);
-            }
-            Event::Leave { .. } => {
-                a.enter = None;
-                a.pressed_here = None;
-            }
-            Event::Motion { surface_x, surface_y, .. } => a.moved(surface_x, surface_y),
-            Event::Button { serial, button, state, .. } => {
-                if let Some(b) = button.checked_sub(0x110).filter(|b| *b < 5) {
-                    a.button(serial, b as u8, state == WEnum::Value(ButtonState::Pressed));
-                }
-            }
-            Event::Axis { axis: WEnum::Value(axis), value, .. } => match axis {
-                Axis::VerticalScroll => a.wheel.1 += value * 8.0,
-                Axis::HorizontalScroll => a.wheel.0 += value * 8.0,
-                _ => {}
-            },
-            Event::AxisValue120 { axis: WEnum::Value(axis), value120 } => match axis {
-                Axis::VerticalScroll => a.wheel120.1 += value120,
-                Axis::HorizontalScroll => a.wheel120.0 += value120,
-                _ => {}
-            },
-            Event::Frame => a.pointer_frame(),
-            _ => {}
-        }
-    }
-}
-
-impl Dispatch<ZwpLockedPointerV1, ()> for App {
-    fn event(a: &mut Self, l: &ZwpLockedPointerV1, e: zwp_locked_pointer_v1::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
-        if a.lock.as_ref().is_none_or(|(now, _)| now.id() != l.id()) {
-            return;
-        }
-        match e {
-            zwp_locked_pointer_v1::Event::Locked => {
-                (a.locked, a.lock_asked) = (true, None);
-                a.controls = false;
-                a.nudge = (0.0, 0.0);
-                if !std::mem::replace(&mut a.hinted.0, true) {
-                    a.say("Ctrl+Alt brings the mouse back here", 3);
-                }
-            }
-            zwp_locked_pointer_v1::Event::Unlocked => a.locked = false,
-            _ => {}
-        }
-    }
-}
-
-impl Dispatch<ZwpRelativePointerV1, ()> for App {
-    fn event(a: &mut Self, _: &ZwpRelativePointerV1, e: zwp_relative_pointer_v1::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
-        if let zwp_relative_pointer_v1::Event::RelativeMotion { dx, dy, .. } = e {
-            if a.locked {
-                let k = a.ratio().max(0.01);
-                a.nudge = (a.nudge.0 + dx / k, a.nudge.1 + dy / k);
-            }
-        }
-    }
-}
-
-impl Dispatch<WlKeyboard, ()> for App {
-    fn event(a: &mut Self, _: &WlKeyboard, e: wl_keyboard::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
-        use wl_keyboard::{Event, KeyState};
-        match e {
-            Event::Enter { serial, .. } => {
-                a.serial = serial;
-                a.focus = true;
-            }
-            Event::Leave { .. } => {
-                a.focus = false;
-                a.held = None;
-                a.mods = [false; 6];
-                a.client.send(to_host::RELEASE, &[]);
-            }
-            Event::Key { serial, key, state: WEnum::Value(state), .. } if state != KeyState::Repeated => {
-                a.serial = serial;
-                a.key(key, state == KeyState::Pressed);
-            }
-            Event::RepeatInfo { rate, delay } => a.repeat = (rate, delay),
-            _ => {}
-        }
-    }
-}
-
-impl Dispatch<WlDataDevice, ()> for App {
-    fn event(a: &mut Self, _: &WlDataDevice, e: wl_data_device::Event, _: &(), conn: &Connection, _: &QueueHandle<Self>) {
-        match e {
-            wl_data_device::Event::DataOffer { id } => a.offers.push((id, vec![])),
-            wl_data_device::Event::Selection { id } => {
-                if let Some((old, _)) = a.selection.take() {
-                    old.destroy();
-                }
-                a.selection = id.and_then(|id| a.take_offer(&id));
-                a.send_selection(conn);
-            }
-            wl_data_device::Event::Enter { serial, id: Some(id), .. } => {
-                let Some((offer, mimes)) = a.take_offer(&id) else { return };
-                if a.live() && mimes.iter().any(|m| m == FILES_MIME) {
-                    offer.accept(serial, Some(FILES_MIME.into()));
-                    offer.set_actions(DndAction::Copy, DndAction::Copy);
-                    let host = a.client.view.lock().unwrap().host.clone();
-                    a.say(format!("Drop to copy to the Downloads folder of {host}"), 60);
-                    a.dropping = Some((offer, mimes));
-                } else {
-                    offer.accept(serial, None);
-                    offer.destroy();
-                }
-            }
-            wl_data_device::Event::Leave => {
-                if let Some((offer, _)) = a.dropping.take() {
-                    offer.destroy();
-                    a.note = None;
-                }
-            }
-            wl_data_device::Event::Drop => a.receive_files(conn),
-            _ => {}
-        }
-    }
-    event_created_child!(App, WlDataDevice, [
-        wl_data_device::EVT_DATA_OFFER_OPCODE => (WlDataOffer, ()),
-    ]);
-}
-
-impl Dispatch<WlDataOffer, ()> for App {
-    fn event(a: &mut Self, o: &WlDataOffer, e: wl_data_offer::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
-        if let wl_data_offer::Event::Offer { mime_type } = e {
-            if let Some((_, m)) = a.offers.iter_mut().find(|(cur, _)| cur.id() == o.id()) {
-                m.push(mime_type);
-            }
-        }
-    }
-}
-
-impl Dispatch<WlDataSource, ()> for App {
-    fn event(a: &mut Self, s: &WlDataSource, e: wl_data_source::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
-        match e {
-            wl_data_source::Event::Send { fd, .. } => {
-                if let Some((_, t)) = a.source.as_ref().filter(|(cur, _)| cur.id() == s.id()) {
-                    let t = t.clone();
-                    std::thread::spawn(move || File::from(fd).write_all(t.as_bytes()));
-                }
-            }
-            wl_data_source::Event::Cancelled => {
-                s.destroy();
-                if a.source.as_ref().is_some_and(|(cur, _)| cur.id() == s.id()) {
-                    a.source = None;
-                }
-            }
-            _ => {}
-        }
-    }
-}
-
-delegate_noop!(App: WlCompositor);
-delegate_noop!(App: WlSubcompositor);
-delegate_noop!(App: WlSubsurface);
-delegate_noop!(App: WlRegion);
-delegate_noop!(App: WlShmPool);
-delegate_noop!(App: WlDataDeviceManager);
-delegate_noop!(App: WpViewporter);
-delegate_noop!(App: WpViewport);
-delegate_noop!(App: WpFractionalScaleManagerV1);
-delegate_noop!(App: ZwpIdleInhibitManagerV1);
-delegate_noop!(App: ZwpIdleInhibitorV1);
-delegate_noop!(App: ZwpKeyboardShortcutsInhibitManagerV1);
-delegate_noop!(App: ZxdgDecorationManagerV1);
-delegate_noop!(App: ignore ZxdgToplevelDecorationV1);
-delegate_noop!(App: ZwpPointerConstraintsV1);
-delegate_noop!(App: ZwpRelativePointerManagerV1);
-delegate_noop!(App: ignore WlShm);
-delegate_noop!(App: ignore WlSurface);
-delegate_noop!(App: ignore ZwpKeyboardShortcutsInhibitorV1);
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn dropped_files_are_found() {
-        let l = "# comment\r\nfile:///home/a/caf%C3%A9%20100%25.txt\r\nfile://elsewhere/tmp/x\r\nhttps://example.com/y\r\n";
-        assert_eq!(dropped_paths(l), [PathBuf::from("/home/a/café 100%.txt"), PathBuf::from("/tmp/x")]);
-    }
 
     #[test]
     fn choices_are_kept() {

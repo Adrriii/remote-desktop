@@ -85,7 +85,7 @@ fn answer(request: &str, open: &dyn Fn(Option<net::Id>, Option<String>) -> Resul
             if let Some(s) = crate::stream::current().filter(|s| Some(s.id) == id) {
                 s.end();
             }
-            done(net::forget_peer(&id.unwrap_or_default()))
+            done(net::forget_peer(&id.unwrap_or_default(), cfg!(windows)))
         }
         ("POST", "/rename") if id.is_some() => done(net::rename_peer(&id.unwrap_or_default(), &query(path, "name").unwrap_or_default())),
         _ => ("404 Not Found", String::new()),

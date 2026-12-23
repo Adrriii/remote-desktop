@@ -291,8 +291,175 @@ impl Machine for Demo {
 }
 
 pub fn demo_host(busy: bool) -> Result<()> {
-    let l = TcpListener::bind(("0.0.0.0", net::host_port()))?;
+    let l = TcpListener::bind((net::listen_on(), net::host_port()))?;
     std::thread::spawn(net::answer_discovery);
     println!("READY");
     stream::serve(l, Door::new(Box::new(Printed)), Arc::new(Demo { busy: AtomicBool::new(busy), ..Default::default() }))
+}
+
+// ---------------------------------------------------------------- a viewer without a window
+
+/// Opens the computer at `address` and does what it reads from standard input, one command a line.
+pub fn probe(address: &str) -> Result<()> {
+    use crate::client::Client;
+    use crate::net::{both, to_host};
+    let c = Client::new(None, Box::new(|| {}));
+    let (v, a) = (c.clone(), address.to_owned());
+    std::thread::spawn(move || v.run(Some(a)));
+    let w = c.clone();
+    std::thread::spawn(move || {
+        let mut told = String::new();
+        loop {
+            let (ack, stage) = {
+                let mut v = w.view.lock().unwrap();
+                v.damage.clear();
+                if let Some(n) = v.note.take() {
+                    println!("NOTE {n}");
+                }
+                if let Some(t) = v.clipboard.take() {
+                    println!("COPIED {t:?}");
+                }
+                (v.ack.take(), format!("{:?}", v.stage))
+            };
+            if let Some(id) = ack {
+                w.send(to_host::ACK, &id.to_le_bytes());
+            }
+            if stage != told {
+                println!("STAGE {stage}");
+                told = stage;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    });
+    for l in std::io::stdin().lines() {
+        let l = l?;
+        let (cmd, rest) = l.split_once(' ').unwrap_or((&l, ""));
+        let n: Vec<i32> = rest.split(' ').filter_map(|n| n.parse().ok()).collect();
+        let two = || [(n[0] as i16).to_le_bytes(), (n[1] as i16).to_le_bytes()].concat();
+        match cmd {
+            "pin" => c.enter_pin(rest.into()),
+            "wait" => std::thread::sleep(Duration::from_millis(n[0] as u64)),
+            "move" => c.send(to_host::MOVE, &two()),
+            "nudge" => c.send(to_host::NUDGE, &two()),
+            "wheel" => c.send(to_host::WHEEL, &two()),
+            "click" => [1, 0].iter().for_each(|d| c.send(to_host::BUTTON, &[n[0] as u8, *d])),
+            "key" => [1, 0].iter().for_each(|d| c.send(to_host::KEY, &[&(n[0] as u16).to_le_bytes()[..], &[*d]].concat())),
+            "hold" => c.send(to_host::KEY, &[&(n[0] as u16).to_le_bytes()[..], &[n[1] as u8]].concat()),
+            "copy" => c.send(both::CLIPBOARD, rest.as_bytes()),
+            "sound" => c.send(to_host::AUDIO, &[n[0] as u8]),
+            "screen" => c.choose_screen(n[0] as u8),
+            "file" => c.drop_files(vec![rest.into()]),
+            "say" => println!("--- {rest}"),
+            "state" => {
+                let v = c.view.lock().unwrap();
+                println!("{}x{} screen {} of {:?} pointer {:?} checks {:?} {:?}", v.frame.w, v.frame.h, v.screen, v.screens, v.pointer, v.checks, v.stats);
+            }
+            "shot" => {
+                let v = c.view.lock().unwrap();
+                let (w, mut px) = (v.frame.w, v.frame.px.iter().map(|p| p | 0xff00_0000).collect::<Vec<_>>());
+                if let Some((sw, sh, _, _, s)) = v.shape.as_ref().filter(|_| v.pointer.0) {
+                    for (i, p) in s.iter().enumerate().filter(|(_, p)| *p >> 24 > 127) {
+                        let (x, y) = (v.pointer.1 + (i % sw) as i32, v.pointer.2 + (i / sw) as i32);
+                        if i / sw < *sh && x >= 0 && y >= 0 && (x as usize) < w && (y as usize) < v.frame.h {
+                            px[y as usize * w + x as usize] = p | 0xff00_0000;
+                        }
+                    }
+                }
+                std::fs::write(rest, png(w, v.frame.h, &px))?;
+            }
+            _ => println!("? {l}"),
+        }
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------- the Windows viewer, out of sight
+
+/// Opens the viewer on a desktop of its own that nobody sees, and does what it reads from standard
+/// input: messages for the window, and pictures of it.
+#[cfg(windows)]
+pub fn trial_viewer(address: &str) -> Result<()> {
+    use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
+    use windows::Win32::System::StationsAndDesktops::*;
+    use windows::Win32::UI::WindowsAndMessaging::*;
+    use windows::core::w;
+    // A window station of its own also has its own clipboard.
+    unsafe { SetProcessWindowStation(CreateWindowStationW(None, 0, 0x1000_0000, None)?)? };
+    let desktop = unsafe { CreateDesktopW(&windows::core::HSTRING::from(format!("remote-desktop-trial-{}", std::process::id())), None, None, DESKTOP_CONTROL_FLAGS(0), 0x1000_0000, None)? };
+    unsafe { SetThreadDesktop(desktop)? };
+    let d = desktop.0 as isize;
+    std::thread::spawn(move || -> Result<()> {
+        unsafe { SetThreadDesktop(HDESK(d as _))? };
+        let window = || unsafe { FindWindowW(w!("remote-desktop-viewer-address"), None) }.unwrap_or_default();
+        while window().is_invalid() {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let h: HWND = window();
+        let post = |m: u32, wp: usize, lp: isize| unsafe {
+            let _ = PostMessageW(Some(h), m, WPARAM(wp), LPARAM(lp));
+        };
+        for l in std::io::stdin().lines() {
+            let l = l?;
+            let (cmd, rest) = l.split_once(' ').unwrap_or((&l, ""));
+            let n: Vec<i32> = rest.split(' ').filter_map(|n| n.parse().ok()).collect();
+            let at = |i: usize| (n[i + 1] as u16 as isize) << 16 | n[i] as u16 as isize;
+            match cmd {
+                "wait" => std::thread::sleep(Duration::from_millis(n[0] as u64)),
+                "focus" => post(WM_SETFOCUS, 0, 0),
+                "blur" => post(WM_KILLFOCUS, 0, 0),
+                "move" => post(WM_MOUSEMOVE, 0, at(0)),
+                "click" => {
+                    post(WM_LBUTTONDOWN, 1, at(0));
+                    post(WM_LBUTTONUP, 0, at(0));
+                }
+                "right" => {
+                    post(WM_RBUTTONDOWN, 2, at(0));
+                    post(WM_RBUTTONUP, 0, at(0));
+                }
+                "wheel" => post(WM_MOUSEWHEEL, (n[0] as i16 as u16 as usize) << 16, 0),
+                // Scan codes, 256 and up for extended ones.
+                "key" | "down" | "up" => {
+                    let lp = ((n[0] & 0x1ff) << 16) as isize;
+                    if cmd != "up" {
+                        post(WM_KEYDOWN, 0, lp);
+                    }
+                    if cmd != "down" {
+                        post(WM_KEYUP, 0, lp | 0xc000_0000);
+                    }
+                }
+                "size" => unsafe {
+                    let _ = ShowWindow(h, SW_RESTORE);
+                    let _ = SetWindowPos(h, None, 0, 0, n[0], n[1], SWP_NOZORDER | SWP_NOMOVE);
+                },
+                "show" => {
+                    let _ = unsafe { ShowWindow(h, SHOW_WINDOW_CMD(n[0])) };
+                }
+                "copy" => crate::host::set_clipboard(rest)?,
+                "clip" => println!("CLIP {:?}", crate::host::get_clipboard()),
+                // Half a second of silence, to see that sound can be played.
+                "silence" => {
+                    let s = crate::win::speaker();
+                    for _ in 0..50 {
+                        let _ = s.send(vec![0; 1920]);
+                    }
+                    println!("silence played");
+                }
+                "drop" => crate::win::drop_on(h, rest),
+                "close" => post(WM_CLOSE, 0, 0),
+                "state" => unsafe {
+                    let (mut r, mut c, mut t) = (RECT::default(), RECT::default(), [0u16; 200]);
+                    let _ = (GetWindowRect(h, &mut r), GetClientRect(h, &mut c));
+                    let n = GetWindowTextW(h, &mut t) as usize;
+                    println!("window {r:?} inside {}x{} maximized {} title {:?}", c.right, c.bottom, IsZoomed(h).as_bool(), String::from_utf16_lossy(&t[..n]));
+                },
+                "shot" => {
+                    *crate::win::SAVE_TO.lock().unwrap() = Some(rest.into());
+                    post(WM_PAINT, 0, 0);
+                }
+                _ => println!("? {l}"),
+            }
+        }
+        Ok(())
+    });
+    crate::viewer::run(None, Some(address.into()))
 }

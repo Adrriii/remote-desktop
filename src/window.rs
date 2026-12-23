@@ -82,18 +82,10 @@ unsafe fn pump() {
     }
 }
 
-fn app_icon(size: i32) -> HICON {
+pub fn app_icon(size: i32) -> HICON {
     unsafe {
         let m = GetModuleHandleW(None).unwrap_or_default();
         LoadImageW(Some(m.into()), PCWSTR(1 as _), IMAGE_ICON, size, size, LR_SHARED).map(|h| HICON(h.0)).unwrap_or_default()
-    }
-}
-
-fn title(p: &Panel) -> String {
-    match p {
-        // Also how a screen reader announces the PIN.
-        Panel::Pin(name, _, pin, _) => format!("PIN {} {} for {name}", &pin[..3], &pin[3..]),
-        _ => "remote-desktop".into(),
     }
 }
 
@@ -120,7 +112,7 @@ unsafe fn create(state: Box<State>) -> Handle {
         let _ = AdjustWindowRectExForDpi(&mut r, style, false, ex, dpi);
         let (w, h) = (r.right - r.left, r.bottom - r.top);
         let (x, y) = ((GetSystemMetrics(SM_CXSCREEN) - w) / 2, (GetSystemMetrics(SM_CYSCREEN) - h) / 2);
-        let hwnd = CreateWindowExW(ex, class, &HSTRING::from(title(&panel)), style, x, y, w, h, None, None, Some(module.into()), Some(Box::into_raw(state).cast())).unwrap_or_default();
+        let hwnd = CreateWindowExW(ex, class, &HSTRING::from(ui::title(&panel)), style, x, y, w, h, None, None, Some(module.into()), Some(Box::into_raw(state).cast())).unwrap_or_default();
         let dark = 1i32;
         let _ = DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, (&raw const dark).cast(), 4);
         let _ = ShowWindow(hwnd, SW_SHOW);
@@ -293,12 +285,27 @@ unsafe fn update_tray(hwnd: HWND, add: bool) {
     }
 }
 
+/// Tells something from a program without a tray icon: shows one for as long as the message.
+pub fn tell_briefly(text: &str) {
+    unsafe {
+        let h = CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), w!("remote-desktop"), WS_POPUP, 0, 0, 0, 0, None, None, None, None).unwrap_or_default();
+        let mut n = NOTIFYICONDATAW { cbSize: size_of::<NOTIFYICONDATAW>() as u32, hWnd: h, uID: 2, uFlags: NIF_ICON | NIF_TIP | NIF_INFO, hIcon: app_icon(GetSystemMetrics(SM_CXSMICON)), dwInfoFlags: NIIF_NONE, ..Default::default() };
+        copy_to(&mut n.szTip, "remote-desktop");
+        copy_to(&mut n.szInfoTitle, "remote-desktop");
+        copy_to(&mut n.szInfo, text);
+        let _ = Shell_NotifyIconW(NIM_ADD, &n);
+        std::thread::sleep(Duration::from_secs(6));
+        let _ = Shell_NotifyIconW(NIM_DELETE, &n);
+        let _ = DestroyWindow(h);
+    }
+}
+
 /// Asks which files to send to the viewer. One question at a time.
 pub fn pick_files() {
     static ASKING: Mutex<()> = Mutex::new(());
     std::thread::spawn(|| {
         let Ok(_one) = ASKING.try_lock() else { return };
-        let files = choose_files();
+        let files = choose_files("Send files to the connected device");
         if !files.is_empty() {
             if let Err(e) = stream::queue_files(&files) {
                 news("Nothing was sent".into(), e.to_string());
@@ -307,22 +314,23 @@ pub fn pick_files() {
     });
 }
 
-fn choose_files() -> Vec<String> {
+pub fn choose_files(title: &str) -> Vec<String> {
     // Owned by a topmost window of our own, so that it opens in front of whatever is there.
     let owner = unsafe { CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, w!("STATIC"), w!("remote-desktop"), WS_POPUP, 0, 0, 0, 0, None, None, None, None) }.unwrap_or_default();
-    let files = ask_files(owner);
+    let files = ask_files(owner, title);
     let _ = unsafe { DestroyWindow(owner) };
     files
 }
 
-fn ask_files(owner: HWND) -> Vec<String> {
+fn ask_files(owner: HWND, title: &str) -> Vec<String> {
+    let title = HSTRING::from(title);
     let mut buf = vec![0u16; 64 << 10];
     let mut o = OPENFILENAMEW {
         lStructSize: size_of::<OPENFILENAMEW>() as u32,
         hwndOwner: owner,
         lpstrFile: PWSTR(buf.as_mut_ptr()),
         nMaxFile: buf.len() as u32,
-        lpstrTitle: w!("Send files to the connected device"),
+        lpstrTitle: PCWSTR(title.as_ptr()),
         Flags: OFN_ALLOWMULTISELECT | OFN_EXPLORER | OFN_FILEMUSTEXIST | OFN_NOCHANGEDIR,
         ..Default::default()
     };
@@ -342,7 +350,7 @@ unsafe fn menu(hwnd: HWND) {
     unsafe {
         let Ok(m) = CreatePopupMenu() else { return };
         let who = TRAY.lock().unwrap().connected.clone();
-        let peers = net::peers();
+        let peers = net::guests();
         let item = |m: HMENU, id: usize, text: &str, on: bool| {
             let _ = AppendMenuW(m, if on { MF_STRING } else { MF_STRING | MF_GRAYED }, id, &HSTRING::from(text.replace('&', "&&")));
         };
@@ -385,7 +393,7 @@ unsafe fn menu(hwnd: HWND) {
                 let p = &peers[n - 100];
                 let ask = format!("Remove {}?\n\nIt will need a new PIN to connect again.", p.name);
                 if MessageBoxW(Some(hwnd), &HSTRING::from(ask), w!("remote-desktop"), MB_OKCANCEL | MB_ICONQUESTION | MB_SETFOREGROUND) == IDOK {
-                    if let Err(e) = net::forget_peer(&p.id) {
+                    if let Err(e) = net::forget_peer(&p.id, true) {
                         news("Could not remove it".into(), e.to_string());
                     }
                     if let Some(s) = stream::current().filter(|s| s.id == p.id) {

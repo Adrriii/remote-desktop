@@ -824,6 +824,14 @@ pub fn panel(p: &mut Paint, s: &Panel, t: f32, hover: Option<Action>) -> Hits {
     hits
 }
 
+pub fn title(p: &Panel) -> String {
+    match p {
+        // Also how a screen reader announces the PIN.
+        Panel::Pin(name, _, pin, _) => format!("PIN {} {} for {name}", &pin[..3], &pin[3..]),
+        _ => "remote-desktop".into(),
+    }
+}
+
 pub fn hit(hits: &Hits, x: f32, y: f32) -> Option<Action> {
     hits.iter().find(|(a, _)| a.has(x, y)).map(|(_, a)| *a)
 }

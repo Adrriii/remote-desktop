@@ -75,11 +75,29 @@ pub fn home() -> PathBuf {
 
 /// Every network, except in the trial installation, which must not make Windows ask about its firewall.
 pub fn listen_on() -> &'static str {
-    if cfg!(feature = "dev") && std::env::var_os("REMOTE_DESKTOP_TRIAL").is_some() { "127.0.0.1" } else { "0.0.0.0" }
+    if trial() { "127.0.0.1" } else { "0.0.0.0" }
+}
+
+/// Being tested on a computer in use.
+pub fn trial() -> bool {
+    cfg!(feature = "dev") && std::env::var_os("REMOTE_DESKTOP_TRIAL").is_some()
 }
 
 pub fn data_dir() -> PathBuf {
     std::env::var_os("REMOTE_DESKTOP_DIR").map(PathBuf::from).unwrap_or_else(|| if cfg!(windows) { home().join(".remote-desktop") } else { home().join(".config/remote-desktop") })
+}
+
+pub fn log(text: &str) {
+    use std::io::Write;
+    println!("{text}");
+    let path = data_dir().join("log.txt");
+    if std::fs::metadata(&path).is_ok_and(|m| m.len() > 500_000) {
+        let _ = std::fs::remove_file(&path);
+    }
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+        let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
+        let _ = writeln!(f, "{t} {text}");
+    }
 }
 
 pub fn hex(b: &[u8]) -> String {
@@ -97,7 +115,7 @@ pub fn unhex<const N: usize>(s: &str) -> Option<[u8; N]> {
     Some(o)
 }
 
-fn write_private(path: &Path, text: &str) -> Result<()> {
+pub fn write_private(path: &Path, text: &str) -> Result<()> {
     fs::create_dir_all(path.parent().context("no folder")?)?;
     let tmp = path.with_extension("tmp");
     let mut o = fs::OpenOptions::new();
@@ -132,7 +150,7 @@ pub fn my_name() -> String {
 pub struct Peer {
     pub id: Id,
     pub key: Key,
-    /// Known addresses, best first, comma separated.
+    /// Known addresses, best first, comma separated. "-" for a device that may open this one.
     pub addr: String,
     pub name: String,
 }
@@ -147,23 +165,46 @@ pub fn peers() -> Vec<Peer> {
         .collect()
 }
 
+impl Peer {
+    /// It may open this computer. Otherwise this computer may open it.
+    pub fn is_guest(&self) -> bool {
+        self.addr == "-"
+    }
+}
+
+/// Computers that this one can open.
+pub fn devices() -> Vec<Peer> {
+    peers().into_iter().filter(|p| !p.is_guest()).collect()
+}
+
+/// Devices that can open this computer.
+pub fn guests() -> Vec<Peer> {
+    peers().into_iter().filter(Peer::is_guest).collect()
+}
+
+/// Each direction is paired on its own, so two computers may be here twice.
 pub fn save_peer(peer: Peer) -> Result<()> {
+    let _one = CHANGING.lock().unwrap();
     let mut all = peers();
-    all.retain(|p| p.id != peer.id);
+    all.retain(|p| p.id != peer.id || p.is_guest() != peer.is_guest());
     all.insert(0, peer);
     let text: String = all.iter().map(line).collect();
     write_private(&data_dir().join("peers"), &text)
 }
 
+static CHANGING: Mutex<()> = Mutex::new(());
+
 /// Gives a paired computer another name on this one.
 pub fn rename_peer(id: &Id, name: &str) -> Result<()> {
+    let _one = CHANGING.lock().unwrap();
     let mut all = peers();
     all.iter_mut().filter(|p| p.id == *id).for_each(|p| p.name = clean_name(name.as_bytes()));
     write_private(&data_dir().join("peers"), &all.iter().map(line).collect::<String>())
 }
 
-pub fn forget_peer(id: &Id) -> Result<()> {
-    let text: String = peers().iter().filter(|p| p.id != *id).map(line).collect();
+pub fn forget_peer(id: &Id, guest: bool) -> Result<()> {
+    let _one = CHANGING.lock().unwrap();
+    let text: String = peers().iter().filter(|p| p.id != *id || p.is_guest() != guest).map(line).collect();
     write_private(&data_dir().join("peers"), &text)
 }
 
@@ -364,14 +405,14 @@ pub fn discover(wait: Duration) -> Result<Vec<(Id, String, SocketAddr)>> {
         sent |= u.send_to(ASK, (to, port)).is_ok();
     }
     ensure!(sent, "no network");
-    let (end, mut b) = (Instant::now() + wait, [0; 256]);
+    let (end, mut b, me) = (Instant::now() + wait, [0; 256], my_id()?);
     let mut found: Vec<(Id, String, SocketAddr)> = Vec::new();
     while let Some(left) = end.checked_duration_since(Instant::now()).filter(|d| !d.is_zero()) {
         u.set_read_timeout(Some(left))?;
         let Ok((n, from)) = u.recv_from(&mut b) else { continue };
         if let Some(m) = b[..n].strip_prefix(ANSWER).filter(|m| m.len() >= 16) {
             let id: Id = m[..16].try_into()?;
-            if !found.iter().any(|(i, ..)| *i == id) {
+            if id != me && !found.iter().any(|(i, ..)| *i == id) {
                 found.push((id, clean_name(&m[16..]), SocketAddr::new(from.ip(), port)));
             }
         }
@@ -460,7 +501,7 @@ impl Door {
         let (mode, id): (u8, Id) = (hello[4], hello[5..].try_into()?);
         match mode {
             VIEW | FILES => {
-                let Some(peer) = peers().into_iter().find(|p| p.id == id) else {
+                let Some(peer) = guests().into_iter().find(|p| p.id == id) else {
                     s.write_all(&[0])?;
                     return Ok(None);
                 };

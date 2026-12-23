@@ -80,7 +80,7 @@ pub fn picture_hash(f: &Frame) -> u64 {
 
 impl Client {
     pub fn new(target: Option<net::Id>, wake: Box<dyn Fn() + Send + Sync>) -> Arc<Self> {
-        let known = net::peers().into_iter().find(|p| target.is_none_or(|t| t == p.id));
+        let known = net::devices().into_iter().find(|p| target.is_none_or(|t| t == p.id));
         Arc::new(Client {
             view: Mutex::new(View {
                 stage: known.map_or(Stage::Finding(false), |p| Stage::Connecting(p.name, false)),
@@ -150,7 +150,7 @@ impl Client {
     }
 
     fn peers(&self) -> Vec<net::Peer> {
-        let mut p = net::peers();
+        let mut p = net::devices();
         p.retain(|p| self.target.is_none_or(|t| t == p.id));
         p
     }
@@ -436,15 +436,21 @@ impl Client {
     }
 }
 
+/// Tells the person something when there is no window to show it in.
 pub fn notify(text: &str) {
-    if cfg!(target_os = "linux") {
-        if let Ok(mut c) = std::process::Command::new("notify-send").args(["-a", "remote-desktop", "-i", "remote-desktop", "remote-desktop", text]).spawn() {
-            std::thread::spawn(move || c.wait());
-        }
+    #[cfg(target_os = "linux")]
+    if let Ok(mut c) = std::process::Command::new("notify-send").args(["-a", "remote-desktop", "-i", "remote-desktop", "remote-desktop", text]).spawn() {
+        std::thread::spawn(move || c.wait());
     }
+    #[cfg(windows)]
+    crate::window::tell_briefly(text);
 }
 
+#[cfg(windows)]
+use crate::win::speaker;
+
 /// Plays through the desktop's own sound tools, so the viewer needs no sound libraries.
+#[cfg(target_os = "linux")]
 fn speaker() -> mpsc::SyncSender<Vec<u8>> {
     use std::io::Write;
     use std::process::{Command, Stdio};
@@ -514,7 +520,7 @@ fn remember(peer: &net::Peer, addr: SocketAddr) -> Result<()> {
 }
 
 fn learn<'a>(peer: &net::Peer, new: impl Iterator<Item = &'a str>) -> Result<()> {
-    let peer = net::peers().into_iter().find(|p| p.id == peer.id).ok_or_else(|| anyhow!("no longer paired"))?;
+    let peer = net::devices().into_iter().find(|p| p.id == peer.id).ok_or_else(|| anyhow!("no longer paired"))?;
     let mut all = known(&peer);
     for a in new.filter_map(|a| a.parse().ok()) {
         if !all.contains(&a) {
@@ -539,8 +545,8 @@ pub fn online(p: &net::Peer, found: &[(net::Id, String, SocketAddr)]) -> bool {
 pub fn send_files(paths: &[String]) -> Result<()> {
     let r = (|| {
         ensure!(!paths.is_empty(), "Name at least one file.");
-        ensure!(!net::peers().is_empty(), "Open remote-desktop and pair with your PC first.");
-        let link = candidates(&net::peers(), None).into_iter().find_map(|(p, a)| match net::connect(a, net::FILES, &p.key) {
+        ensure!(!net::devices().is_empty(), "Open remote-desktop and pair with your PC first.");
+        let link = candidates(&net::devices(), None).into_iter().find_map(|(p, a)| match net::connect(a, net::FILES, &p.key) {
             Ok(Dialed::Up(tx, rx, s)) => Some((p, tx, rx, s)),
             _ => None,
         });
