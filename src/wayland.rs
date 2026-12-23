@@ -243,6 +243,8 @@ pub fn show(target: Option<net::Id>, address: Option<String>, _: &str) -> Result
         source: None,
     };
     let mut app = App::new(client.clone(), desk, prefs);
+    // Someone is looking at it, even if nothing here is touched.
+    let _awake = crate::portal::stay_awake();
     std::thread::spawn(move || client.run(address));
 
     while !app.closed {

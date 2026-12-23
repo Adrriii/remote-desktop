@@ -129,12 +129,40 @@ impl Bus {
 
 /// Whether this desktop can let other devices control it at all.
 pub fn possible() -> bool {
-    bus().is_ok_and(|b| b.property(REMOTE, "version").is_some() && b.property(CAST, "version").is_some())
+    static YES: AtomicBool = AtomicBool::new(false);
+    if !YES.load(Relaxed) && bus().is_ok_and(|b| b.property(REMOTE, "version").is_some() && b.property(CAST, "version").is_some()) {
+        YES.store(true, Relaxed);
+    }
+    YES.load(Relaxed)
 }
 
-/// Whether the person has allowed it before, so that nobody needs to be there.
-pub fn allowed() -> bool {
-    token_file().exists()
+/// Whether other devices can open this computer: see `agent::sharing`.
+pub fn standing() -> &'static str {
+    match () {
+        _ if !possible() => "no",
+        _ if token_file().exists() => "ready",
+        _ if bus().ok().and_then(|b| b.property(REMOTE, "version")).unwrap_or(1) < 2 => "asks",
+        _ => "ask",
+    }
+}
+
+/// Keeps the computer and its screens on until dropped.
+pub struct Awake(OwnedObjectPath);
+
+pub fn stay_awake() -> Option<Awake> {
+    let mut o = Options::new();
+    o.insert("reason", Value::from("A remote-desktop session is open"));
+    // 4 is sleeping, 8 is being idle.
+    let m = bus().ok()?.conn.call_method(Some(DESKTOP), PATH, Some("org.freedesktop.portal.Inhibit"), "Inhibit", &("", 12u32, o)).ok()?;
+    Some(Awake(m.body().deserialize().ok()?))
+}
+
+impl Drop for Awake {
+    fn drop(&mut self) {
+        if let Ok(b) = bus() {
+            let _ = b.conn.call_method(Some(DESKTOP), &self.0, Some("org.freedesktop.portal.Request"), "Close", &());
+        }
+    }
 }
 
 fn token_file() -> std::path::PathBuf {

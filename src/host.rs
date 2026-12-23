@@ -14,6 +14,7 @@ use windows::Win32::Media::Audio::*;
 use windows::Win32::System::Com::{CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx};
 use windows::Win32::System::DataExchange::*;
 use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock};
+use windows::Win32::System::Power::{ES_CONTINUOUS, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED, SetThreadExecutionState};
 use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST};
 use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
@@ -28,7 +29,7 @@ pub fn dpi_aware() {
     let _ = unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
 }
 
-/// The PC app: one per PC, with a tray icon.
+/// The app in the background: one per computer, with a tray icon.
 pub fn run() -> Result<()> {
     dpi_aware();
     std::fs::create_dir_all(net::data_dir())?;
@@ -44,7 +45,7 @@ pub fn run() -> Result<()> {
     log("started");
     std::thread::spawn(install::wait_for_quit);
     std::thread::spawn(|| net::answer_discovery().inspect_err(|e| log(&format!("discovery: {e:#}"))));
-    std::thread::spawn(|| agent::run(|_, _| Ok(())).inspect_err(|e| log(&format!("page link: {e:#}"))));
+    std::thread::spawn(|| agent::run(crate::open_viewer).inspect_err(|e| log(&format!("page link: {e:#}"))));
     std::thread::spawn(|| stream::serve(l, Door::new(Box::new(Dialog::default())), Arc::new(Pc { control: true })));
     window::run_tray();
     if let Some(s) = stream::current() {
@@ -155,7 +156,9 @@ impl Machine for Pc {
         }
     }
     fn sound(&self, s: &Session) {
+        // Runs as long as the session does, so it also keeps the computer and its screens on.
         unsafe {
+            SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED);
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         }
         while s.live() {
@@ -172,11 +175,22 @@ impl Machine for Pc {
         log(text);
     }
     fn connected(&self, name: Option<&str>) {
+        if name.is_some() && self.control {
+            wake_screens();
+        }
         window::connected(name);
     }
     fn received(&self, file: &std::path::Path) {
         log(&format!("received {}", file.display()));
         window::news("File received".into(), format!("{} is in your Downloads.", file.file_name().unwrap_or_default().to_string_lossy()));
+    }
+}
+
+/// Screens that were switched off to save power show nothing to send. Any movement wakes them.
+fn wake_screens() {
+    for dx in [1, -1] {
+        let i = INPUT { r#type: INPUT_MOUSE, Anonymous: INPUT_0 { mi: MOUSEINPUT { dx, dwFlags: MOUSEEVENTF_MOVE, ..Default::default() } } };
+        unsafe { SendInput(&[i], size_of::<INPUT>() as i32) };
     }
 }
 

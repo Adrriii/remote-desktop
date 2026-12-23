@@ -1,4 +1,4 @@
-//! Installing on the PC: for the current user only, except one firewall rule that Windows asks about.
+//! Installing on Windows: for the current user only, except one firewall rule that Windows asks about.
 use crate::ui::{Action, Panel};
 use crate::{host, net, window};
 use anyhow::{Context, Result, ensure};
@@ -41,7 +41,7 @@ fn set(key: &str, name: &str, value: &str) -> Result<()> {
     Ok(())
 }
 
-/// Whether the PC app runs for this user.
+/// Whether the app runs in the background for this user.
 pub fn running() -> bool {
     unsafe { OpenEventW(EVENT_MODIFY_STATE, false, QUIT).map(|e| CloseHandle(e)).is_ok() }
 }
@@ -99,7 +99,7 @@ fn open_firewall(exe: &Path) -> Result<()> {
         return Ok(());
     }
     let rule = format!("advfirewall firewall add rule name={NAME} dir=in action=allow program=\"{}\" profile=any remoteip=localsubnet,100.64.0.0/10", exe.display());
-    let code = elevated(w!("netsh.exe"), &rule).map_err(|_| anyhow::anyhow!("Windows needs your permission so your other devices can reach this PC. Run the installer again and choose Yes."))?;
+    let code = elevated(w!("netsh.exe"), &rule).map_err(|_| anyhow::anyhow!("Windows needs your permission so your other devices can reach this computer. Run the installer again and choose Yes."))?;
     ensure!(code == 0, "Windows did not accept the firewall rule (code {code}).");
     Ok(())
 }
@@ -134,7 +134,7 @@ fn install() -> Result<()> {
     }
     unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-        for (path, args) in shortcuts()?.iter().zip(["send", "host"]) {
+        for (path, args) in shortcuts()?.iter().zip(["send", ""]) {
             let l: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
             l.SetPath(&HSTRING::from(exe.as_os_str()))?;
             l.SetArguments(&HSTRING::from(args))?;

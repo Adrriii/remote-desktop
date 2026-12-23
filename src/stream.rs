@@ -135,7 +135,7 @@ impl Session {
         self.out.close();
         let _ = self.sock.shutdown(std::net::Shutdown::Both);
     }
-    /// Sent away from the PC: the viewer stays disconnected until asked back.
+    /// Sent away from this computer: the viewer stays disconnected until asked back.
     pub fn dismiss(&self) {
         self.out.urgent(to_viewer::TAKEN, vec![]);
         std::thread::sleep(Duration::from_millis(100));
@@ -382,13 +382,13 @@ impl Source for Together {
 fn stream(s: &Session, m: &dyn Machine, before: &mut Vec<Screen>) -> Result<()> {
     let layout = m.layout();
     let all = arrange(m.screens()?);
-    ensure!(!all.is_empty(), "This PC has no screen switched on right now.");
+    ensure!(!all.is_empty(), "That computer has no screen switched on right now.");
     let asked = s.want.load(Relaxed);
     let want = settle(asked, before, &all);
     // Unless something else was asked for in the meantime.
     let _ = s.want.compare_exchange(asked, want, Relaxed, Relaxed);
     *before = all.clone();
-    let protected = "This PC is showing a protected screen, such as an admin prompt or the lock screen.\nThe picture comes back when that closes.";
+    let protected = "That computer is showing a protected screen, such as an admin prompt or the lock screen.\nThe picture comes back when that closes.";
     let mut source: Box<dyn Source> = if want == ALL as usize { Box::new(Together::open(&all, m).context(protected)?) } else { m.open(&all[want]).context(protected)? };
     let (w, h) = (source.shot().cur.w, source.shot().cur.h);
     let (x, y) = if want == ALL as usize { (all.iter().map(|s| s.x).min().unwrap_or(0), all.iter().map(|s| s.y).min().unwrap_or(0)) } else { (all[want].x, all[want].y) };
@@ -612,7 +612,7 @@ fn hold(held: &mut HashSet<(bool, u16)>, what: (bool, u16), down: bool) -> bool 
     }
 }
 
-/// Nothing stays pressed on the PC when the viewer leaves or loses the link.
+/// Nothing stays pressed on the other computer when the viewer leaves or loses the link.
 fn release(held: &mut HashSet<(bool, u16)>, m: &dyn Machine) {
     for (is_button, c) in held.drain() {
         m.input(if is_button { Input::Button(c as u8, false) } else { Input::Key(c, false) });

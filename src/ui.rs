@@ -387,18 +387,18 @@ pub fn mark(p: &mut Paint, x: f32, y: f32, size: f32) {
 /// What the viewer is doing.
 #[derive(Clone, PartialEq, Debug)]
 pub enum Stage {
-    /// Looking for a PC; `true` once that takes long enough to offer typing its address.
+    /// Looking for a device; `true` once that takes long enough to offer typing its address.
     Finding(bool),
-    /// Reaching a known PC; `true` once that takes unusually long.
+    /// Reaching a known one; `true` once that takes unusually long.
     Connecting(String, bool),
-    /// Waiting for the PIN: PC name, and what went wrong last time.
+    /// Waiting for the PIN: its name, and what went wrong last time.
     Pin(String, Option<String>),
     Pairing,
     Refused(String),
     Lost(String),
     /// Shown on another device, named here.
     Taken(String),
-    /// The PC explains why there is no picture.
+    /// It explains why there is no picture.
     Message(String),
     Live,
 }
@@ -446,15 +446,15 @@ pub fn stage(p: &mut Paint, s: &Stage, typed: &str, t: f32, over_picture: bool, 
     let mut y = h / 2.0 - 130.0;
     let text_width = (w - 48.0).min(460.0);
     let (title, body): (String, String) = match s {
-        Stage::Finding(false) => ("Looking for your PC".into(), "Searching your network for remote-desktop.".into()),
-        Stage::Finding(true) => ("Can't find your PC yet".into(), "Check that it is switched on, that remote-desktop is installed on it, and that both are on the same network. Still searching.".into()),
+        Stage::Finding(false) => ("Looking for your devices".into(), "Searching your network for remote-desktop.".into()),
+        Stage::Finding(true) => ("No device found yet".into(), "Check that it is switched on, that remote-desktop is installed on it, and that both are on the same network. Still searching.".into()),
         Stage::Connecting(name, false) => (p.clip(Face::Bold, 26.0, name, text_width), "Connecting…".into()),
         Stage::Connecting(name, true) => (format!("{} is not answering", p.clip(Face::Bold, 26.0, name, text_width - 180.0)), "Check that it is switched on and that both computers are on the same network. Still trying.".into()),
-        Stage::Pin(name, _) => (format!("Connect to {}", p.clip(Face::Bold, 26.0, name, text_width - 140.0)), "Type the 6-digit PIN shown on your PC.".into()),
-        Stage::Pairing => ("Pairing".into(), "Exchanging keys with your PC.".into()),
-        Stage::Refused(e) => ("Your PC did not accept the connection".into(), e.clone()),
+        Stage::Pin(name, _) => (format!("Connect to {}", p.clip(Face::Bold, 26.0, name, text_width - 140.0)), "Type the 6-digit PIN shown on its screen.".into()),
+        Stage::Pairing => ("Pairing".into(), "Exchanging keys.".into()),
+        Stage::Refused(e) => ("The connection was not accepted".into(), e.clone()),
         Stage::Lost(name) => ("Reconnecting".into(), format!("The connection to {name} was interrupted. It resumes by itself.")),
-        Stage::Taken(by) => ("In use on another device".into(), format!("{by} is showing your PC now.")),
+        Stage::Taken(by) => ("In use on another device".into(), format!("{by} has it open now.")),
         Stage::Message(m) => ("No picture right now".into(), m.clone()),
         Stage::Live => return hits,
     };
@@ -528,7 +528,7 @@ pub fn stage(p: &mut Paint, s: &Stage, typed: &str, t: f32, over_picture: bool, 
 
 // ---------------------------------------------------------------- viewer: around the picture
 
-/// The tab strip above the picture: one tab per screen of the PC, all of them on the left.
+/// The tab strip above the picture: one tab per screen of the other computer, all of them on the left.
 #[derive(Clone, PartialEq, Debug, Default)]
 pub struct Strip {
     pub host: String,
@@ -701,8 +701,8 @@ pub fn options(p: &mut Paint, o: &Options, hover: Option<Action>) -> (Hits, f32)
     check(p, &mut hits, &mut y, o.keep_tabs, Action::KeepTabs, "Keep tabs in full screen", "Off gives the picture the whole display. Rest the pointer at the top edge to see the tabs.");
     y += 6.0;
     section(p, &mut y, "Mouse and keyboard");
-    check(p, &mut hits, &mut y, o.free_mouse, Action::FreeMouse, "Free mouse", "The mouse can leave this screen for the PC's other monitors. Ctrl+Alt brings it back here.");
-    check(p, &mut hits, &mut y, o.system_keys, Action::SystemKeys, "Send system keys", "In full screen, shortcuts such as Alt+Tab go to the PC.");
+    check(p, &mut hits, &mut y, o.free_mouse, Action::FreeMouse, "Free mouse", "The mouse can leave this screen for the other computer's other monitors. Ctrl+Alt brings it back here.");
+    check(p, &mut hits, &mut y, o.system_keys, Action::SystemKeys, "Send system keys", "In full screen, shortcuts such as Alt+Tab go to the other computer.");
     press(p, &mut hits, area(left, y, w - left * 2.0, 36.0), Action::PrintScreen, Icon::Keyboard, "Press Print Screen");
     y += 52.0;
     section(p, &mut y, "Files and clipboard");
@@ -712,7 +712,7 @@ pub fn options(p: &mut Paint, o: &Options, hover: Option<Action>) -> (Hits, f32)
     check(p, &mut hits, &mut y, o.clipboard, Action::Clipboard, "Synchronize clipboard", "Shares copied text between both computers.");
     y += 6.0;
     section(p, &mut y, "Sound");
-    check(p, &mut hits, &mut y, o.sound, Action::Sound, "Play the PC's sound here", "It also keeps playing on the PC.");
+    check(p, &mut hits, &mut y, o.sound, Action::Sound, "Play its sound here", "It also keeps playing on the other computer.");
     y += 6.0;
     section(p, &mut y, "Connection");
     for (k, v) in &o.facts {
@@ -744,9 +744,9 @@ pub fn notice(p: &mut Paint, text: &str) {
     p.text(Face::Regular, 14.0, b.x + 16.0, b.y + 24.0, TEXT, &text);
 }
 
-// ---------------------------------------------------------------- PC dialogs
+// ---------------------------------------------------------------- small windows
 
-/// The windows shown on the PC, all 440 by 340 units.
+/// The app's own small windows, all 440 by 340 units.
 #[derive(Clone, PartialEq, Debug)]
 pub enum Panel {
     /// Name of the other device, address, PIN, share of its time left.
@@ -771,7 +771,7 @@ pub fn panel(p: &mut Paint, s: &Panel, t: f32, hover: Option<Action>) -> Hits {
         Panel::Pin(name, from, pin, left) => {
             let name = p.clip(Face::Bold, 20.0, name, w - 60.0);
             p.centered(Face::Bold, 20.0, cx, 50.0, TEXT, &name);
-            p.centered(Face::Regular, 14.0, cx, 74.0, SOFT, &format!("wants to show and control this PC, from {from}"));
+            p.centered(Face::Regular, 14.0, cx, 74.0, SOFT, &format!("wants to see and control this computer, from {from}"));
             let (bw, gap) = (48.0, 8.0);
             let mut x = cx - (6.0 * bw + 5.0 * gap + 14.0) / 2.0;
             for (i, c) in pin.chars().enumerate() {
@@ -795,9 +795,9 @@ pub fn panel(p: &mut Paint, s: &Panel, t: f32, hover: Option<Action>) -> Hits {
         }
         _ => {
             let (title, body): (&str, String) = match s {
-                Panel::Install => ("Install remote-desktop", "Use this PC from your other devices. It starts when you log in, and only devices you pair with a PIN can connect.".into()),
-                Panel::Installed => ("This PC is ready", "Open remote.adri-web.dev on another device and choose this PC. A PIN appears here the first time.".into()),
-                Panel::Remove => ("Remove remote-desktop?", "Paired devices will no longer be able to connect to this PC.".into()),
+                Panel::Install => ("Install remote-desktop", "Open this computer from your other devices, and them from here. It starts when you log in, and only devices you pair with a PIN can connect.".into()),
+                Panel::Installed => ("This computer is ready", "Your devices are listed at remote.adri-web.dev, on each of them. The first time you open one, it shows a PIN.".into()),
+                Panel::Remove => ("Remove remote-desktop?", "Your other devices will no longer be able to open this computer, nor it them.".into()),
                 Panel::Removed => ("remote-desktop is removed", "You can install it again at any time from remote.adri-web.dev.".into()),
                 Panel::Failed(e) => ("That did not work", e.clone()),
                 _ => unreachable!(),

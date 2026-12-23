@@ -92,13 +92,13 @@ pub fn previews(dir: &Path) -> Result<()> {
     let stages = [
         ("finding", Stage::Finding(false), ""),
         ("not-found", Stage::Finding(true), "192.168.1.2"),
-        ("connecting", Stage::Connecting("DESKTOP-PC".into(), false), ""),
-        ("connecting-slow", Stage::Connecting("DESKTOP-PC".into(), true), ""),
-        ("pin", Stage::Pin("DESKTOP-PC".into(), None), "428"),
-        ("pin-wrong", Stage::Pin("A computer with a remarkably long name".into(), Some("That PIN was not right. Check your PC and try again.".into())), ""),
-        ("lost", Stage::Lost("DESKTOP-PC".into()), ""),
+        ("connecting", Stage::Connecting("Office".into(), false), ""),
+        ("connecting-slow", Stage::Connecting("Office".into(), true), ""),
+        ("pin", Stage::Pin("Office".into(), None), "428"),
+        ("pin-wrong", Stage::Pin("A computer with a remarkably long name".into(), Some("That PIN was not right. Check it and try again.".into())), ""),
+        ("lost", Stage::Lost("Office".into()), ""),
         ("taken", Stage::Taken("Living room".into()), ""),
-        ("message", Stage::Message("This PC is showing a protected screen, such as an admin prompt or the lock screen.\nThe picture comes back when that closes.".into()), ""),
+        ("message", Stage::Message("That computer is showing a protected screen, such as an admin prompt or the lock screen.\nThe picture comes back when that closes.".into()), ""),
     ];
     for (n, s, typed) in &stages {
         let mut p = Paint::new(960.0, 600.0, 1.0);
@@ -107,13 +107,13 @@ pub fn previews(dir: &Path) -> Result<()> {
     }
     for (n, screen, full, hover) in [("strip", 0, false, Action::Screen(1)), ("strip-full", 255, true, Action::Close)] {
         let mut p = Paint::new(960.0, ui::STRIP_HEIGHT + ui::STRIP_LABEL, 1.5);
-        let s = Strip { host: "DESKTOP-PC".into(), screens: vec![("DELL U2720Q".into(), "3840 × 2160".into()), ("Display 2".into(), "1920 × 1080".into())], screen, full, maximized: true, options: Some(full) };
+        let s = Strip { host: "Office".into(), screens: vec![("DELL U2720Q".into(), "3840 × 2160".into()), ("Display 2".into(), "1920 × 1080".into())], screen, full, maximized: true, options: Some(full) };
         ui::strip(&mut p, &s, Some(hover));
         save(&p, &dir.join(format!("{n}.png")))?;
     }
     let mut p = Paint::new(ui::OPTIONS_WIDTH, 980.0, 1.25);
     let facts = vec![("Shown within", "3.4 ms".into()), ("Pictures", "60 per second".into()), ("Data", "2.1 MB/s".into()), ("Quality", "pixel-exact".into())];
-    ui::options(&mut p, &Options { host: "DESKTOP-PC".into(), fit: true, system_keys: true, clipboard: true, facts, ..Default::default() }, Some(Action::Upload));
+    ui::options(&mut p, &Options { host: "Office".into(), fit: true, system_keys: true, clipboard: true, facts, ..Default::default() }, Some(Action::Upload));
     save(&p, &dir.join("options.png"))?;
     for (n, s) in [
         ("pin", Panel::Pin("Study".into(), "192.168.1.42".into(), "428913".into(), 0.7)),

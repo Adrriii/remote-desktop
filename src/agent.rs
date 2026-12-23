@@ -1,4 +1,4 @@
-//! Tiny local endpoint for the web page: lists paired devices and starts a session.
+//! Tiny local endpoint for the web page: lists the devices and opens them.
 //! Bound to 127.0.0.1 and answers only pages from SITE, so other websites can use neither.
 use crate::net;
 use anyhow::Result;
@@ -21,20 +21,41 @@ fn json(s: &str) -> String {
     o + "\""
 }
 
+/// Whether other devices can open this computer: "ready", "ask" when somebody has to allow it here
+/// first, "asks" when that is needed every time, or "no".
+fn sharing() -> &'static str {
+    #[cfg(target_os = "linux")]
+    return crate::portal::standing();
+    #[cfg(windows)]
+    "ready"
+}
+
 fn devices() -> String {
-    let peers = net::peers();
-    let start = format!("{{\"version\":\"{}\",\"name\":{},\"host\":{}", env!("CARGO_PKG_VERSION"), json(&net::my_name()), cfg!(windows));
-    if cfg!(windows) {
-        // Viewers connect to this PC; there is nothing here to open.
-        let names: Vec<String> = peers.iter().map(|p| format!("{{\"id\":\"{}\",\"name\":{}}}", net::hex(&p.id), json(&p.name))).collect();
-        let viewer = crate::stream::current().map_or("null".into(), |s| json(&s.name));
-        return format!("{start},\"viewer\":{viewer},\"paired\":[{}],\"devices\":[]}}", names.join(","));
-    }
+    let (peers, guests) = (net::devices(), net::guests());
     let found = net::discover(Duration::from_millis(300)).unwrap_or_default();
     let row = |id: &net::Id, name: &str, paired: bool, on: bool| format!("{{\"id\":\"{}\",\"name\":{},\"paired\":{paired},\"online\":{on}}}", net::hex(id), json(name));
     let mut rows: Vec<String> = peers.iter().map(|p| row(&p.id, &p.name, true, crate::client::online(p, &found))).collect();
     rows.extend(found.iter().filter(|(id, ..)| !peers.iter().any(|p| p.id == *id)).map(|(id, name, _)| row(id, name, false, true)));
-    format!("{start},\"devices\":[{}]}}", rows.join(","))
+    let guests: Vec<String> = guests.iter().map(|p| format!("{{\"id\":\"{}\",\"name\":{}}}", net::hex(&p.id), json(&p.name))).collect();
+    let viewer = crate::stream::current().map_or("null".into(), |s| format!("\"{}\"", net::hex(&s.id)));
+    format!(
+        "{{\"version\":\"{}\",\"name\":{},\"sharing\":\"{}\",\"viewer\":{viewer},\"paired\":[{}],\"devices\":[{}]}}",
+        env!("CARGO_PKG_VERSION"),
+        json(&net::my_name()),
+        sharing(),
+        guests.join(","),
+        rows.join(",")
+    )
+}
+
+/// Asks the app that runs in the background on this computer, as the page would.
+pub fn ask(line: &str) -> Result<String> {
+    let mut s = TcpStream::connect_timeout(&([127, 0, 0, 1], PORT).into(), Duration::from_millis(500))?;
+    s.set_read_timeout(Some(Duration::from_secs(5)))?;
+    write!(s, "{line} HTTP/1.1\r\nHost: 127.0.0.1:{PORT}\r\nOrigin: {SITE}\r\n\r\n")?;
+    let mut t = String::new();
+    s.read_to_string(&mut t)?;
+    Ok(t.split_once("\r\n\r\n").map(|(_, b)| b.to_owned()).unwrap_or_default())
 }
 
 /// `key` from a query string, percent-decoded.
@@ -76,16 +97,31 @@ fn answer(request: &str, open: &dyn Fn(Option<net::Id>, Option<String>) -> Resul
     match (method, path.split('?').next().unwrap_or("")) {
         ("OPTIONS", _) => ("204 No Content", String::new()),
         ("GET", "/devices") => ("200 OK", devices()),
-        ("POST", "/open") if !cfg!(windows) => match query(path, "address") {
+        ("POST", "/open") => match query(path, "address") {
             Some(a) if !is_address(&a) => done(Err(anyhow::anyhow!("That is not an address. It looks like 192.168.1.20 or a computer name."))),
             a => done(open(id, a)),
         },
         ("POST", "/forget") if id.is_some() => {
-            // A computer that is no longer paired does not stay connected either.
-            if let Some(s) = crate::stream::current().filter(|s| Some(s.id) == id) {
+            let guest = query(path, "guest").is_some();
+            // A device that may no longer open this one does not stay connected either.
+            if let Some(s) = crate::stream::current().filter(|s| guest && Some(s.id) == id) {
                 s.end();
             }
-            done(net::forget_peer(&id.unwrap_or_default(), cfg!(windows)))
+            done(net::forget_peer(&id.unwrap_or_default(), guest))
+        }
+        ("POST", "/disconnect") => {
+            if let Some(s) = crate::stream::current() {
+                s.dismiss();
+            }
+            done(Ok(()))
+        }
+        // The desktop's question, for when it was closed or missed.
+        #[cfg(target_os = "linux")]
+        ("POST", "/share") => {
+            if crate::stream::current().is_none() {
+                std::thread::spawn(|| crate::linux::allow().inspect_err(|e| crate::client::notify(&e.to_string())));
+            }
+            done(Ok(()))
         }
         ("POST", "/rename") if id.is_some() => done(net::rename_peer(&id.unwrap_or_default(), &query(path, "name").unwrap_or_default())),
         _ => ("404 Not Found", String::new()),
@@ -140,7 +176,7 @@ mod tests {
         assert_eq!(ask("https://remote.adri-web.dev.evil.example", "127.0.0.1:47821", "POST /open"), "403 Forbidden");
         assert_eq!(ask(SITE, "evil.example:47821", "POST /open"), "403 Forbidden");
         assert_eq!(answer("GET /devices HTTP/1.1\r\nHost: 127.0.0.1:47821\r\n\r\n", &|_, _| Ok(())).0, "403 Forbidden");
-        assert_eq!(ask(SITE, "127.0.0.1:47821", "POST /open?address=192.168.1.20"), if cfg!(windows) { "404 Not Found" } else { "200 OK" });
+        assert_eq!(ask(SITE, "127.0.0.1:47821", "POST /open?address=192.168.1.20"), "200 OK");
         assert!(is_address("some-pc.local:47820") && is_address("[fe80::1]:47820"));
         assert!(!is_address("--help") && !is_address("a b") && !is_address(""));
         assert_eq!(query("/rename?id=00ff&name=Caf%C3%A9%20%26%20co", "name").as_deref(), Some("Café & co"));

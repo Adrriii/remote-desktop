@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// The app in the background: the page's link to this computer, and the door for other devices.
-pub fn run(open: impl Fn(Option<net::Id>, Option<String>) -> Result<()> + Send + Sync + 'static) -> Result<()> {
+pub fn run() -> Result<()> {
     std::fs::create_dir_all(net::data_dir())?;
     std::thread::spawn(|| {
         if !portal::possible() {
@@ -30,7 +30,7 @@ pub fn run(open: impl Fn(Option<net::Id>, Option<String>) -> Result<()> + Send +
             Err(e) => log(&format!("port {}: {e}", net::host_port())),
         }
     });
-    agent::run(open)
+    agent::run(crate::open_viewer)
 }
 
 /// Asks the person once whether other devices may control this computer.
@@ -333,6 +333,8 @@ impl Machine for Pc {
         }
     }
     fn sound(&self, s: &Session) {
+        // Runs as long as the session does, so it also keeps the computer and its screens on.
+        let _awake = portal::stay_awake();
         while s.live() {
             if s.audio.load(Relaxed) {
                 if let Err(e) = sound(s) {

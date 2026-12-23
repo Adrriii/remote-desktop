@@ -231,9 +231,7 @@ pub struct App {
 pub fn run(target: Option<net::Id>, address: Option<String>) -> Result<()> {
     std::fs::create_dir_all(net::data_dir())?;
     // The web page talks to the agent. It starts with the desktop; this covers the first run.
-    if std::net::TcpStream::connect_timeout(&([127, 0, 0, 1], crate::agent::PORT).into(), Duration::from_millis(300)).is_err() {
-        let _ = crate::spawn(&[if cfg!(windows) { "host" } else { "agent" }]);
-    }
+    let _ = crate::start_background();
     // A second click on the same device must not start a second viewer.
     let id = target.or_else(|| net::devices().first().map(|p| p.id)).unwrap_or_default();
     let name = if address.is_some() { "address".into() } else { net::hex(&id[..4]) };
@@ -381,7 +379,7 @@ impl App {
         self.note = None;
     }
 
-    /// Brings window, pointer and clipboard in line with what arrived from the PC.
+    /// Brings window, pointer and clipboard in line with what arrived from the other computer.
     pub fn update(&mut self) -> Result<()> {
         let client = self.client.clone();
         let mut v = client.view.lock().unwrap();
@@ -489,7 +487,7 @@ impl App {
     }
 
     /// In full screen the tabs come when the pointer rests at the top edge, so that passing by on
-    /// the way to a browser tab of the PC does not bring them up.
+    /// the way to a browser tab of the other computer does not bring them up.
     fn update_controls(&mut self) {
         let now = Instant::now();
         let y = self.mouse.1;
@@ -541,7 +539,7 @@ impl App {
                 ((aw - sw) / 2, top + (ah - sh) / 2, sw, sh)
             };
         } else {
-            // One pixel of the PC on one pixel here. What does not fit follows the pointer.
+            // One pixel of the other computer on one pixel here. What does not fit follows the pointer.
             let axis = |room: i32, n: usize, t: f64| -> (usize, usize, i32, i32) {
                 let see = ((room as f64 * k).round() as usize).min(n);
                 let size = ((see as f64 / k).round() as i32).clamp(1, room);
@@ -719,7 +717,7 @@ impl App {
         self.cursor_now = want;
     }
 
-    /// Shows the PC's pointer as part of the picture, or hands over to the viewer's own.
+    /// Shows the other computer's pointer as part of the picture, or hands over to the viewer's own.
     fn place_ghost(&mut self, on: bool, x: i32, y: i32) {
         if !on {
             return self.ghost_off();
@@ -756,7 +754,7 @@ impl App {
         }
     }
 
-    /// Hands the mouse to the PC or takes it back, as the option and the situation ask.
+    /// Hands the mouse to the other computer or takes it back, as the option and the situation ask.
     fn update_lock(&mut self) {
         let want = self.prefs.free_mouse && self.live() && !self.mouse_here && !self.options_open && self.focus && self.inside && (self.lock_on || !self.over_interface() && self.edge().is_none());
         if want && !self.lock_on {
@@ -926,7 +924,7 @@ impl App {
             Action::Upload => self.choose_files(),
             Action::Download => {
                 self.client.send(to_host::PICK, &[]);
-                self.say("Choose the files in the window that opens on the PC", 4);
+                self.say("Choose the files in the window that opens on the other computer", 4);
             }
             Action::Minimize => self.desk.window(Do::Minimize),
             Action::Maximize => self.desk.window(Do::Maximize(!self.maximized)),
@@ -965,7 +963,7 @@ impl App {
             Action::SystemKeys => {
                 self.prefs.system_keys = !self.prefs.system_keys;
                 self.grab_shortcuts();
-                self.say(if self.prefs.system_keys { "In full screen, Alt+Tab goes to the PC" } else { "Alt+Tab stays on this computer" }, 2);
+                self.say(if self.prefs.system_keys { "In full screen, Alt+Tab goes to the other computer" } else { "Alt+Tab stays on this computer" }, 2);
                 self.save_prefs();
             }
             Action::FreeMouse => {
@@ -1002,7 +1000,7 @@ impl App {
 
     // ------------------------------------------------------------ keyboard
 
-    /// System shortcuts go to the PC only in full screen, where nothing of this desktop is in view.
+    /// System shortcuts go to the other computer only in full screen, where nothing of this desktop is in view.
     pub fn grab_shortcuts(&mut self) {
         self.desk.grab_keys(self.fullscreen && self.live() && self.prefs.system_keys);
     }
@@ -1048,7 +1046,7 @@ impl App {
             self.controls = self.fullscreen;
             self.controls_until = Instant::now() + Duration::from_secs(3);
             if !std::mem::replace(&mut self.hinted.1, true) {
-                self.say("Click the picture to hand the mouse to the PC again", 3);
+                self.say("Click the picture to hand the mouse over again", 3);
             }
         }
         if !self.live() {
@@ -1075,7 +1073,7 @@ impl App {
             14 => {
                 self.typed.pop();
             }
-            // Keys meant for the PC may still arrive just after the screen was taken over.
+            // Keys meant for the other computer may still arrive just after the screen was taken over.
             28 | 96 if self.stage_since.elapsed() > Duration::from_secs(1) => self.act(Action::Go),
             1 if matches!(self.stage, Stage::Finding(_) | Stage::Connecting(..) | Stage::Pin(..) | Stage::Pairing | Stage::Refused(_)) => self.closed = true,
             // Keys that give a dot on common layouts.

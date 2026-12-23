@@ -1,4 +1,4 @@
-//! Viewer logic without any window: finds the PC, pairs, stays connected, decodes the picture.
+//! Viewer logic without any window: finds the other computer, pairs, stays connected, decodes the picture.
 use crate::codec::{Canvas, Frame, Rect, decode};
 use crate::net::{self, Dialed, Inbox, Outbox, both, to_host, to_viewer};
 use crate::stream::ALL;
@@ -116,7 +116,7 @@ impl Client {
         self.out.lock().unwrap().urgent(kind, body.to_vec());
     }
 
-    /// Shows a screen of the PC, or `ALL`.
+    /// Shows a screen of the other computer, or `ALL`.
     pub fn choose_screen(&self, i: u8) {
         let mut v = self.view.lock().unwrap();
         // Empty stands for all of them.
@@ -263,13 +263,13 @@ impl Client {
             g.take()
         };
         let Some(pin) = pin else {
-            *wrong = Some("That PIN has expired. Your PC shows a new one.".into());
+            *wrong = Some("That PIN has expired. The other computer shows a new one.".into());
             return Ok(());
         };
         self.show(Stage::Pairing);
         if let Err(e) = net::finish_pairing(s, &pin) {
             eprintln!("pairing: {e:#}");
-            *wrong = Some("That PIN was not right. Check your PC and try again.".into());
+            *wrong = Some("That PIN was not right. Check it and try again.".into());
         }
         Ok(())
     }
@@ -352,7 +352,7 @@ impl Client {
                     v.checks.0 += 1;
                     if picture_hash(&v.frame) != want {
                         v.checks.1 += 1;
-                        eprintln!("picture differs from the PC; asking for a fresh one");
+                        eprintln!("picture differs from the original; asking for a fresh one");
                         out.urgent(to_host::REFRESH, vec![]);
                     }
                 }
@@ -407,7 +407,7 @@ impl Client {
                     Err(e) => {
                         eprintln!("file: {e:#}");
                         if kind == both::FILE_END {
-                            self.note(format!("A file from the PC could not be saved: {e}"));
+                            self.note(format!("A file from the other computer could not be saved: {e}"));
                         }
                     }
                 },
@@ -416,7 +416,7 @@ impl Client {
         }
     }
 
-    /// Copies files into the PC's Downloads folder over the open connection.
+    /// Copies files into the other computer's Downloads folder over the open connection.
     pub fn drop_files(self: &Arc<Self>, paths: Vec<std::path::PathBuf>) {
         let c = self.clone();
         std::thread::spawn(move || {
@@ -512,7 +512,7 @@ fn candidates(peers: &[net::Peer], typed: Option<&str>) -> Vec<(net::Peer, Socke
     v
 }
 
-/// Puts the PC used last, and the address that worked, first.
+/// Puts the other computer used last, and the address that worked, first.
 fn remember(peer: &net::Peer, addr: SocketAddr) -> Result<()> {
     let mut all = vec![addr];
     all.extend(known(peer).into_iter().filter(|a| *a != addr));
@@ -541,16 +541,16 @@ pub fn online(p: &net::Peer, found: &[(net::Id, String, SocketAddr)]) -> bool {
     found.iter().any(|(id, ..)| *id == p.id) || known(p).par_iter().any(|a| TcpStream::connect_timeout(a, Duration::from_millis(400)).is_ok())
 }
 
-/// `remote-desktop send`: copies files into the PC's Downloads folder, with or without a viewer.
+/// `remote-desktop send`: copies files into the other computer's Downloads folder, with or without a viewer.
 pub fn send_files(paths: &[String]) -> Result<()> {
     let r = (|| {
         ensure!(!paths.is_empty(), "Name at least one file.");
-        ensure!(!net::devices().is_empty(), "Open remote-desktop and pair with your PC first.");
+        ensure!(!net::devices().is_empty(), "Open a device from the page first.");
         let link = candidates(&net::devices(), None).into_iter().find_map(|(p, a)| match net::connect(a, net::FILES, &p.key) {
             Ok(Dialed::Up(tx, rx, s)) => Some((p, tx, rx, s)),
             _ => None,
         });
-        let (peer, mut tx, mut rx, sock) = link.context("Your PC could not be reached.")?;
+        let (peer, mut tx, mut rx, sock) = link.context("None of your devices could be reached.")?;
         sock.set_read_timeout(Some(Duration::from_secs(60)))?;
         for p in paths {
             net::send_file(p.as_ref(), &mut |k, b| tx.send(k, &b))?;

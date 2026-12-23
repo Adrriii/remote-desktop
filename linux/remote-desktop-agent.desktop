@@ -1,7 +1,7 @@
 [Desktop Entry]
 Type=Application
 Name=remote-desktop (web page link)
-Comment=Lets the remote-desktop web page list your PCs and open them
+Comment=Lets the remote-desktop web page list your devices, and them open this one
 Exec=remote-desktop agent
 Icon=remote-desktop
 Terminal=false

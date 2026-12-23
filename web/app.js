@@ -64,7 +64,7 @@ function draw() {
   main.replaceChildren(...[
     trouble && h('p', { class: 'trouble', role: 'alert' }, trouble),
     data && LATEST !== 'dev' && data.version !== LATEST && step === 'start' && update(),
-    ...(step === 'installing' ? [installing()] : data ? (data.host ? pc() : viewer()) : [setup()]),
+    ...(step === 'installing' ? [installing()] : data ? overview() : [setup()]),
   ].filter(Boolean));
   main.querySelector('[autofocus]')?.focus();
 }
@@ -75,8 +75,10 @@ function update() {
     install('Update'));
 }
 
-function device({ id, name, icon: shape, state, on, open, tools = true }) {
-  if (editing === id) {
+function device({ id, name, icon: shape, state, on, open, tools = true, guest = false, action }) {
+  // A device can be in both lists.
+  const key = guest ? `guest ${id}` : id;
+  if (editing === key) {
     return h('li', { class: 'device' }, h('form', {
       onsubmit: e => { e.preventDefault(); rename(id, new FormData(e.target).get('name').trim()); },
       onkeydown: e => { if (e.key === 'Escape') { editing = null; draw(); } },
@@ -87,25 +89,36 @@ function device({ id, name, icon: shape, state, on, open, tools = true }) {
   return h('li', { class: on ? 'device' : 'device off' },
     h(open ? 'button' : 'div', { class: 'open', onclick: open }, icon(shape), words),
     tools && h('div', { class: 'tools' },
-      h('button', { title: 'Rename', 'aria-label': `Rename ${name}`, onclick: () => { editing = id; draw(); } }, icon('pencil')),
-      h('button', { title: 'Remove', 'aria-label': `Remove ${name}`, onclick: () => remove(id, name) }, icon('bin'))));
+      h('button', { title: 'Rename', 'aria-label': `Rename ${name}`, onclick: () => { editing = key; draw(); } }, icon('pencil')),
+      h('button', { title: 'Remove', 'aria-label': `Remove ${name}`, onclick: () => remove(id, name, guest) }, icon('bin'))),
+    action && h('div', { class: 'tools' }, h('button', { class: 'plain', onclick: () => act(action[1]) }, action[0])));
 }
 
-// On the computer that views: its PCs, one click to open.
-function viewer() {
+function overview() {
+  // Version 0.1 could only open or only be opened; updating brings the rest.
+  const old = !data.sharing;
   const list = data.devices.map(d => device({
     id: d.id, name: d.name, icon: 'screen', on: d.online, tools: d.paired,
     state: opening === d.id ? 'Opening…' : !d.paired ? 'New. Its screen will show a PIN to type here' : d.online ? 'Online' : 'Offline',
     open: () => open(d.id),
   }));
+  const viewer = data.paired?.find(p => p.id === data.viewer || p.name === data.viewer);
+  const mine = data.viewer ? [`${viewer?.name || 'A device'} is connected`, !old && ['Disconnect', '/disconnect']]
+    : { ask: ['Has to be allowed once before other devices can open it', ['Allow', '/share']],
+      asks: ['Ready. Its desktop asks for permission each time it is opened'],
+      no: ['Other devices cannot open it: its desktop does not support that. GNOME and KDE Plasma do'] }[data.sharing] || ['Ready to be opened from your other devices'];
   return [
-    h('section', {}, h('h2', {}, 'Remote devices'),
+    !(old && data.host) && h('section', {}, h('h2', {}, 'Remote devices'),
       list.length ? h('ul', { class: 'devices' }, list)
-        : h('p', { class: 'lead' }, 'No PC found on this network yet. PCs appear here by themselves once remote-desktop is installed on them.')),
-    h('section', {}, h('h2', {}, 'Set up another PC'),
-      h('p', { class: 'lead' }, `On the Windows PC, open ${location.host} and click Install.`),
-      editing === 'address' ? byAddress() : h('button', { class: 'link', onclick: () => { editing = 'address'; draw(); } }, 'PC not in the list? Connect with its address')),
-  ];
+        : h('p', { class: 'lead' }, 'No other computer found on this network yet. They appear here by themselves once remote-desktop is installed on them.')),
+    !(old && !data.host) && h('section', {}, h('h2', {}, 'This device'),
+      h('ul', { class: 'devices' }, device({ id: 'me', name: data.name, icon: 'screen', on: !['ask', 'no'].includes(data.sharing), tools: false, state: mine[0], action: mine[1] }))),
+    data.paired?.length > 0 && h('section', {}, h('h2', {}, 'Can open this device'),
+      h('ul', { class: 'devices' }, data.paired.map(p => device({ ...p, icon: 'screen', on: p === viewer, guest: true, state: p === viewer ? 'Connected' : 'Paired' })))),
+    h('section', {}, h('h2', {}, 'Add another computer'),
+      h('p', { class: 'lead' }, `Open ${location.host} on it and click Install. It then shows up here, and this one shows up there.`),
+      !(old && data.host) && (editing === 'address' ? byAddress() : h('button', { class: 'link', onclick: () => { editing = 'address'; draw(); } }, 'Not in the list? Connect with its address'))),
+  ].filter(Boolean);
 }
 
 function byAddress() {
@@ -113,23 +126,8 @@ function byAddress() {
     class: 'address',
     onsubmit: e => { e.preventDefault(); const a = new FormData(e.target).get('address').trim(); editing = null; act(`/open?address=${encodeURIComponent(a)}`); },
     onkeydown: e => { if (e.key === 'Escape') { editing = null; draw(); } },
-  }, h('input', { name: 'address', placeholder: '192.168.1.20', 'aria-label': 'Address of the PC', required: true, autofocus: true, autocomplete: 'off', spellcheck: 'false' }),
+  }, h('input', { name: 'address', placeholder: '192.168.1.20', 'aria-label': 'Address of the computer', required: true, autofocus: true, autocomplete: 'off', spellcheck: 'false' }),
   h('button', {}, 'Connect'), h('button', { type: 'button', class: 'plain', onclick: () => { editing = null; draw(); } }, 'Cancel'));
-}
-
-// On the PC: whether it can be reached and by whom.
-function pc() {
-  return [
-    h('section', {}, h('h2', {}, 'This device'),
-      h('ul', { class: 'devices' }, device({
-        id: 'me', name: data.name, icon: 'screen', on: true, tools: false,
-        state: data.viewer ? `${data.viewer} is connected` : 'Ready to be opened from another device',
-      }))),
-    data.paired.length > 0 && h('section', {}, h('h2', {}, 'Paired devices'),
-      h('ul', { class: 'devices' }, data.paired.map(p => device({ ...p, icon: 'screen', on: data.viewer === p.name, state: data.viewer === p.name ? 'Connected' : 'Can open this PC' })))),
-    h('section', {}, h('h2', {}, 'Set up another device'),
-      h('p', { class: 'lead' }, `On a Linux computer, open ${location.host} and click Install. This PC then shows up there.`)),
-  ].filter(Boolean);
 }
 
 function kind() {
@@ -148,8 +146,8 @@ function install(label) {
 
 function setup() {
   if (os === 'other') {
-    return h('section', {}, h('h2', {}, 'Your Windows PCs, from any Linux computer'),
-      h('p', { class: 'lead' }, `Open ${location.host} on each computer and click Install. This device is not supported.`));
+    return h('section', {}, h('h2', {}, 'All your computers, from any of them'),
+      h('p', { class: 'lead' }, `Open ${location.host} on each Windows or Linux computer and click Install. This device is not supported.`));
   }
   if (access === 'denied' && memory.get('installed')) {
     return h('section', {}, h('h2', {}, 'Your browser is blocking the app'),
@@ -164,10 +162,8 @@ function setup() {
         h('button', { class: 'plain', onclick: () => { memory.set('installed', ''); shown = ''; draw(); } }, 'Install again')));
   }
   return h('section', {},
-    h('h2', {}, os === 'windows' ? 'Open this PC from another device' : 'Open your PCs from this computer'),
-    h('p', { class: 'lead' }, os === 'windows'
-      ? 'Install remote-desktop here and on the Linux computer you want to open it from. Both need to be on the same network.'
-      : 'Install remote-desktop here and on every Windows PC you want to open. They need to be on the same network.'),
+    h('h2', {}, 'All your computers, from any of them'),
+    h('p', { class: 'lead' }, 'Install remote-desktop on each of your Windows and Linux computers. Any of them can then open the others. They need to be on the same network.'),
     install('Install'),
     h('p', { class: 'lead' }, h('button', { class: 'link', onclick: () => { memory.set('installed', '1'); listen(); shown = ''; draw(); } }, 'Already installed on this computer')));
 }
@@ -179,14 +175,15 @@ function installing() {
   const cancel = h('button', { class: 'link', onclick: () => { step = 'start'; if (!data) memory.set('installed', ''); draw(); } }, 'Back');
   const steps = os === 'windows' ? [
     item('Open remote-desktop.exe', h('p', {}, 'It is in your browser’s downloads. Windows does not know this app yet: if it says it protected your PC, choose More info, then Run anyway.')),
-    item('Click Install', h('p', {}, 'Windows asks once for permission, so that your other devices can reach this PC.')),
+    item('Click Install', h('p', {}, 'Windows asks once for permission, so that your other devices can reach this one.')),
     item('Come back here', allow || h('p', {}, 'This page continues by itself.')),
   ] : [
     item('Open the downloaded file', h('p', {}, 'It is in your browser’s downloads. Your software app opens.')),
     item('Click Install', h('p', {}, 'It asks for your password, as for any app.')),
     item('Start it', h('p', {}, 'Your browser asks whether to open remote-desktop: say yes.'), allow, h('div', { class: 'buttons' }, h('a', { class: 'button', href: 'remote-desktop:ready' }, 'Start'))),
+    item('Allow it to be opened', h('p', {}, 'Your desktop asks once: choose the screens, turn on “Allow Remote Interaction” if it is there, then click Share.')),
   ];
-  return h('section', {}, h('h2', {}, 'Three clicks left'), h('ol', { class: 'steps' }, steps), h('p', { class: 'waiting' }, 'Waiting for the app on this computer'), cancel);
+  return h('section', {}, h('h2', {}, os === 'windows' ? 'Three clicks left' : 'Almost there'), h('ol', { class: 'steps' }, steps), h('p', { class: 'waiting' }, 'Waiting for the app on this computer'), cancel);
 }
 
 // ---------------------------------------------------------------- talking to the app
@@ -239,13 +236,13 @@ async function rename(id, name) {
   if (name) await act(`/rename?id=${id}&name=${encodeURIComponent(name)}`);
 }
 
-function remove(id, name) {
+function remove(id, name, guest) {
   const d = document.getElementById('ask');
   d.querySelector('h2').textContent = `Remove ${name}?`;
-  d.querySelector('p').textContent = data.host ? 'It can no longer open this PC until you pair it again with a PIN.' : 'To open it again you will need a new PIN from its screen.';
+  d.querySelector('p').textContent = guest || data.host ? 'It can no longer open this device until you pair it again with a PIN.' : 'To open it again you will need a new PIN from its screen.';
   d.querySelector('[value=yes]').textContent = 'Remove';
   d.returnValue = '';
-  d.onclose = () => { if (d.returnValue === 'yes') act(`/forget?id=${id}`); };
+  d.onclose = () => { if (d.returnValue === 'yes') act(`/forget?id=${id}${guest ? '&guest=1' : ''}`); };
   d.showModal();
 }
 

@@ -1,4 +1,4 @@
-//! Windows of the PC app (drawn by `ui`) and its tray icon.
+//! The app's small windows on Windows (drawn by `ui`) and its tray icon.
 use crate::ui::{self, Action, Hits, PANEL_SIZE, Paint, Panel};
 use crate::{agent, net, stream};
 use std::sync::{Arc, Mutex, mpsc};
@@ -285,6 +285,10 @@ unsafe fn update_tray(hwnd: HWND, add: bool) {
     }
 }
 
+pub fn browse(url: &str) {
+    unsafe { ShellExecuteW(None, w!("open"), &HSTRING::from(url), None, None, SW_SHOWNORMAL) };
+}
+
 /// Tells something from a program without a tray icon: shows one for as long as the message.
 pub fn tell_briefly(text: &str) {
     unsafe {
@@ -368,7 +372,7 @@ unsafe fn menu(hwnd: HWND) {
             let _ = AppendMenuW(m, if peers.is_empty() { MF_POPUP | MF_GRAYED } else { MF_POPUP }, sub.0 as usize, w!("Remove a paired device"));
         }
         line();
-        item(m, 3, "Open my devices page", true);
+        item(m, 3, "My devices", true);
         item(m, 4, "Quit", true);
         let mut at = POINT::default();
         let _ = GetCursorPos(&mut at);
@@ -384,7 +388,7 @@ unsafe fn menu(hwnd: HWND) {
                 }
             }
             3 => {
-                ShellExecuteW(None, w!("open"), &HSTRING::from(agent::SITE), None, None, SW_SHOWNORMAL);
+                browse(agent::SITE);
             }
             4 => {
                 let _ = DestroyWindow(hwnd);

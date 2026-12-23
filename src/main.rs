@@ -41,47 +41,80 @@ fn strings(a: &[&str]) -> Vec<String> {
     a.iter().map(|s| s.to_string()).collect()
 }
 
-#[cfg(windows)]
+/// What both systems do with their arguments.
 fn run(args: &[&str]) -> Result<()> {
     match args.first().copied() {
-        // Double-clicked: offers to install when run from Downloads, else starts the host.
+        // Double-clicked: offers to install when run from Downloads.
+        #[cfg(windows)]
         None if install::start()? => Ok(()),
-        None | Some("host") => host::run(),
-        // From the web page. The link carries nothing that is acted on beyond "start".
-        Some(a) if a.starts_with("remote-desktop:") => host::run(),
+        // From the app menu: the page lists everything there is to open.
+        None => {
+            start_background()?;
+            show_page()
+        }
+        // The page's Start button. A link carries nothing acted on beyond "start".
+        Some(a) if a.starts_with("remote-desktop:") => {
+            start_background()?;
+            // The desktop asks here, while somebody is in front of it, whether this computer may be opened.
+            #[cfg(target_os = "linux")]
+            if portal::standing() == "ask" {
+                return linux::allow();
+            }
+            Ok(())
+        }
+        #[cfg(windows)]
+        Some("host") => host::run(),
+        #[cfg(target_os = "linux")]
+        Some("agent") => linux::run(),
         Some("open") => viewer::run(args.get(1).and_then(|s| net::unhex(s)), None),
         Some("at") if args.len() == 2 => viewer::run(None, Some(args[1].into())),
-        Some("send") => stream::queue_files(&strings(&args[1..])).inspect_err(|e| window::tell(&ui::Panel::Failed(e.to_string()))),
+        Some("send") => send(&strings(&args[1..])),
+        #[cfg(windows)]
         Some("uninstall") => install::uninstall(),
+        #[cfg(windows)]
         Some("selftest") => selftest::run(args.get(1).and_then(|s| s.parse().ok()).unwrap_or(10)),
+        #[cfg(windows)]
         Some("selftest-viewer") => selftest::viewer(args.get(1).and_then(|s| s.parse().ok()).unwrap_or(10)),
+        Some(a) if a.starts_with(|c: char| c.is_ascii_digit()) => viewer::run(None, Some(a.into())),
         Some(a) => dev_command(a, args),
     }
 }
 
-#[cfg(target_os = "linux")]
-fn run(args: &[&str]) -> Result<()> {
-    match args.first().copied() {
-        // From the app menu or the web page. A link carries nothing acted on beyond "start".
-        None => viewer::run(None, None),
-        // The page's Start button: only the background app, no window. It may run already. The desktop
-        // asks here, while somebody is in front of it, whether this computer may be controlled.
-        Some("remote-desktop:ready") => {
-            let _ = spawn(&["agent"]);
-            if portal::possible() && !portal::allowed() { linux::allow() } else { Ok(()) }
-        }
-        Some(a) if a.starts_with("remote-desktop:") => viewer::run(None, None),
-        Some("open") => viewer::run(args.get(1).and_then(|s| net::unhex(s)), None),
-        Some("at") if args.len() == 2 => viewer::run(None, Some(args[1].into())),
-        Some("agent") => linux::run(|id, address| match (id, address) {
-            (_, Some(a)) => spawn(&["at", &a]),
-            (Some(id), _) => spawn(&["open", &net::hex(&id)]),
-            _ => spawn(&[]),
-        }),
-        Some("send") => client::send_files(&strings(&args[1..])),
-        Some(a) if a.starts_with(|c: char| c.is_ascii_digit()) => viewer::run(None, Some(a.into())),
-        Some(a) => dev_command(a, args),
+/// The part that answers the page and other devices. Nothing happens when it runs already.
+fn start_background() -> Result<()> {
+    if std::net::TcpStream::connect_timeout(&([127, 0, 0, 1], agent::PORT).into(), std::time::Duration::from_millis(300)).is_err() {
+        spawn(&[if cfg!(windows) { "host" } else { "agent" }])?;
     }
+    Ok(())
+}
+
+fn show_page() -> Result<()> {
+    #[cfg(windows)]
+    window::browse(agent::SITE);
+    #[cfg(target_os = "linux")]
+    if !std::process::Command::new("xdg-open").arg(agent::SITE).status().is_ok_and(|s| s.success()) {
+        return viewer::run(None, None);
+    }
+    Ok(())
+}
+
+/// Opens a device in a window of its own, for the page.
+fn open_viewer(id: Option<net::Id>, address: Option<String>) -> Result<()> {
+    match (id, address) {
+        (_, Some(a)) => spawn(&["at", &a]),
+        (Some(id), _) => spawn(&["open", &net::hex(&id)]),
+        _ => anyhow::bail!("Choose a device."),
+    }
+}
+
+/// Copies files to whoever is connected to this computer, or else to the device opened last.
+fn send(files: &[String]) -> Result<()> {
+    let watched = agent::ask("GET /devices").is_ok_and(|t| t.contains("\"viewer\":\""));
+    if watched || net::devices().is_empty() {
+        let r = if watched { stream::queue_files(files) } else { Err(anyhow::anyhow!("No device is connected.")) };
+        return r.inspect_err(|e| client::notify(&format!("Nothing was sent. {e}")));
+    }
+    client::send_files(files)
 }
 
 /// Where this program is. After an update Linux says that the running one was deleted.
@@ -117,7 +150,7 @@ fn dev_command(name: &str, _args: &[&str]) -> Result<()> {
         _ => {}
     }
     anyhow::bail!(
-        "remote-desktop {}: \"{name}\" is not a command.\n\n  remote-desktop              open\n  remote-desktop 192.168.1.20 open the PC at this address\n  remote-desktop send FILES   copy files to the other machine",
+        "remote-desktop {}: \"{name}\" is not a command.\n\n  remote-desktop              show the page with your devices\n  remote-desktop 192.168.1.20 open the computer at this address\n  remote-desktop send FILES   copy files to the other computer",
         env!("CARGO_PKG_VERSION")
     )
 }

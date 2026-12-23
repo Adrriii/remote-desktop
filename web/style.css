@@ -54,7 +54,8 @@ svg { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-width:
 .device .state { font-weight: 400; font-size: 14px; color: var(--soft); }
 .device .state.on::before { content: ""; display: inline-block; width: 8px; height: 8px; margin-right: 8px; border-radius: 50%; background: var(--good); }
 .device .tools { display: flex; padding-right: 12px; }
-.tools button { width: 44px; padding: 0; justify-content: center; background: none; color: var(--soft); }
+.tools .plain { padding: 0 16px; width: auto; color: var(--text); background: var(--raised); }
+.tools button:not(.plain) { width: 44px; padding: 0; justify-content: center; background: none; color: var(--soft); }
 .tools button:hover { background: var(--line); color: var(--text); }
 .device form { flex: 1; display: flex; flex-wrap: wrap; gap: 12px; padding: 19px 20px; }
 .address { display: flex; flex-wrap: wrap; gap: 12px; max-width: 480px; }

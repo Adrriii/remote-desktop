@@ -55,7 +55,7 @@ pub mod to_host {
     pub const SCREEN: u8 = 40; // index u8, 255 for all of them
     pub const AUDIO: u8 = 41; // on u8
     pub const NUDGE: u8 = 43; // dx i16, dy i16 in screen pixels, from wherever the pointer is
-    pub const PICK: u8 = 42; // ask on the PC which files to send
+    pub const PICK: u8 = 42; // ask on the other computer which files to send
 }
 /// Both ways.
 pub mod both {
