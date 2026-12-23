@@ -1,0 +1,91 @@
+@font-face { font-family: Inter; font-weight: 400; font-display: swap; src: url(inter-regular.woff2) format("woff2"); }
+@font-face { font-family: Inter; font-weight: 600; font-display: swap; src: url(inter-semibold.woff2) format("woff2"); }
+
+:root {
+  color-scheme: dark;
+  --ink: #10151b; --panel: #1a212a; --raised: #26303b; --line: #35414e;
+  --text: #f1f4f7; --soft: #a3b0bd; --accent: #ff7d4d; --on-accent: #24100a; --good: #45d18f; --bad: #ff8a80;
+}
+* { box-sizing: border-box; margin: 0; }
+[hidden] { display: none !important; }
+body {
+  min-height: 100vh; display: flex; flex-direction: column; background: var(--ink); color: var(--text);
+  font: 400 16px/1.5 Inter, system-ui, sans-serif; font-synthesis: none;
+}
+header, main, footer { width: 100%; max-width: 880px; margin: 0 auto; padding: 0 24px; }
+header { display: flex; align-items: center; gap: 12px; padding-block: 24px; }
+h1 { font-size: 17px; font-weight: 600; }
+h2 { font-size: 24px; line-height: 1.25; font-weight: 600; letter-spacing: -0.01em; text-wrap: balance; }
+h3 { font-size: 16px; font-weight: 600; }
+main { flex: 1; padding-block: 24px 64px; }
+main > * + * { margin-top: 40px; }
+section > h2 + * { margin-top: 20px; }
+.lead { color: var(--soft); max-width: 60ch; }
+section > h2 + .lead { margin-top: 8px; }
+.lead + *, .steps + *, .buttons + .lead, .button + .lead, .waiting + .link { margin-top: 24px; }
+.steps + * { margin-top: 32px; }
+a { color: var(--text); text-underline-offset: 3px; }
+a:hover { color: var(--accent); }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+button, .button {
+  font: inherit; font-weight: 600; color: var(--on-accent); background: var(--accent); border: 0; border-radius: 8px;
+  min-height: 44px; padding: 10px 20px; cursor: pointer; display: inline-flex; align-items: center; gap: 10px; text-decoration: none;
+}
+button:hover, .button:hover { background: #ff9268; color: var(--on-accent); }
+.plain { background: var(--raised); color: var(--text); }
+.plain:hover { background: var(--line); color: var(--text); }
+.danger { background: var(--bad); }
+.danger:hover { background: #ffa49c; }
+.link { background: none; color: var(--soft); padding: 0; min-height: 0; font-weight: 400; text-decoration: underline; text-underline-offset: 3px; }
+.link:hover { background: none; color: var(--accent); }
+.buttons { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; }
+svg { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; flex: none; }
+
+.devices { list-style: none; padding: 0; display: grid; gap: 12px; }
+.device { position: relative; display: flex; align-items: center; background: var(--panel); border: 1px solid transparent; border-radius: 12px; }
+.device:has(.open:hover) { background: var(--raised); }
+.device .open { flex: 1; min-width: 0; min-height: 84px; gap: 18px; padding: 16px 20px; background: none; color: var(--text); text-align: left; border-radius: 12px; }
+.device div.open { display: flex; align-items: center; }
+.device .open > svg { width: 36px; height: 36px; stroke-width: 1.4; color: var(--accent); }
+.device.off .open > svg { color: var(--soft); }
+.device .words { min-width: 0; display: grid; gap: 2px; }
+.device .name { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.device .state { font-weight: 400; font-size: 14px; color: var(--soft); }
+.device .state.on::before { content: ""; display: inline-block; width: 8px; height: 8px; margin-right: 8px; border-radius: 50%; background: var(--good); }
+.device .tools { display: flex; padding-right: 12px; }
+.tools button { width: 44px; padding: 0; justify-content: center; background: none; color: var(--soft); }
+.tools button:hover { background: var(--line); color: var(--text); }
+.device form { flex: 1; display: flex; flex-wrap: wrap; gap: 12px; padding: 19px 20px; }
+.address { display: flex; flex-wrap: wrap; gap: 12px; max-width: 480px; }
+.address input { flex: 1 1 160px; }
+input { flex: 1; min-width: 0; font: inherit; color: var(--text); background: var(--ink); border: 1px solid var(--line); border-radius: 8px; padding: 9px 12px; min-height: 44px; }
+select { font: inherit; color: var(--text); background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 9px 12px; min-height: 44px; }
+
+.steps { list-style: none; counter-reset: step; padding: 0; display: grid; gap: 24px; max-width: 64ch; }
+.steps li { counter-increment: step; display: grid; grid-template-columns: 32px 1fr; column-gap: 16px; }
+.steps li::before { content: counter(step); grid-row: 1 / span 3; width: 32px; height: 32px; display: grid; place-items: center; border-radius: 50%; background: var(--raised); font-weight: 600; font-size: 14px; }
+.steps li > * { grid-column: 2; }
+.steps h3 { line-height: 32px; }
+.steps p { color: var(--soft); }
+.steps .buttons { margin-top: 12px; }
+.waiting { color: var(--soft); display: flex; align-items: center; gap: 12px; }
+.waiting::before { content: ""; width: 16px; height: 16px; border: 2px solid var(--line); border-top-color: var(--accent); border-radius: 50%; animation: turn 1s linear infinite; flex: none; }
+@keyframes turn { to { transform: rotate(1turn); } }
+.note { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px 24px; background: var(--panel); border-radius: 12px; padding: 16px 20px; }
+.note p { flex: 1 1 280px; }
+.note small { display: block; font-size: 14px; color: var(--soft); }
+.trouble { color: var(--bad); }
+
+footer { padding-block: 24px 32px; color: var(--soft); font-size: 14px; display: flex; flex-wrap: wrap; justify-content: space-between; gap: 12px 32px; }
+footer p { max-width: 56ch; }
+footer nav { display: flex; gap: 20px; }
+footer a { color: var(--soft); }
+
+dialog { margin: auto; width: min(420px, calc(100vw - 32px)); background: var(--panel); color: var(--text); border: 1px solid var(--line); border-radius: 12px; padding: 24px; }
+dialog::backdrop { background: rgb(0 0 0 / .6); }
+dialog h2 { font-size: 18px; }
+dialog p { margin-top: 8px; color: var(--soft); }
+dialog .buttons { margin-top: 24px; justify-content: flex-end; }
+
+@media (prefers-reduced-motion: reduce) { .waiting::before { animation-duration: 4s; } }

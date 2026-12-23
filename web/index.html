@@ -1,122 +1,35 @@
-<!DOCTYPE html>
+<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src http://127.0.0.1:47821; img-src data:; base-uri 'none'; form-action 'none'">
-<meta name="referrer" content="no-referrer">
-<title>My devices</title>
-<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'><rect x='1' y='3' width='14' height='9' rx='1.5' fill='%232f6f5e'/><rect x='5' y='13' width='6' height='1.5' fill='%232f6f5e'/></svg>">
-<style>
-  :root { color-scheme: light dark; --bg: #f4f6f5; --card: #fff; --ink: #18211e; --soft: #5b6863; --line: #d9e0dd; --go: #2f6f5e; --go-ink: #fff; --on: #2c9a6b; }
-  @media (prefers-color-scheme: dark) { :root { --bg: #131816; --card: #1b2220; --ink: #e8eeeb; --soft: #9aa8a2; --line: #2d3733; --go: #6fc3a8; --go-ink: #0d1a16; --on: #5ed39d; } }
-  * { box-sizing: border-box; }
-  body { margin: 0; background: var(--bg); color: var(--ink); font: 16px/1.5 system-ui, sans-serif; }
-  main { max-width: 620px; margin: 0 auto; padding: 56px 16px; }
-  h1 { font-size: 26px; font-weight: 650; margin: 0 0 24px; }
-  h2 { font-size: 18px; font-weight: 600; margin: 0 0 4px; }
-  p { margin: 0 0 16px; color: var(--soft); }
-  [hidden] { display: none !important; }
-  .card { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 20px; margin-bottom: 12px; }
-  .device { display: flex; align-items: center; gap: 16px; }
-  .device div { flex: 1; min-width: 0; }
-  .device h2 { overflow-wrap: anywhere; }
-  .state { font-size: 14px; color: var(--soft); margin: 0; }
-  .state.on::before { content: ""; display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: var(--on); margin-right: 6px; }
-  button, .button { font: inherit; font-weight: 600; border: 0; border-radius: 8px; padding: 10px 20px; min-height: 44px; background: var(--go); color: var(--go-ink); cursor: pointer; text-decoration: none; display: inline-block; }
-  button:disabled { opacity: .45; cursor: default; }
-  button.quiet { background: none; color: var(--go); border: 1px solid var(--line); }
-  :focus-visible { outline: 2px solid var(--go); outline-offset: 2px; }
-  pre { background: var(--bg); border: 1px solid var(--line); border-radius: 8px; padding: 12px; margin: 0 0 12px; white-space: pre-wrap; overflow-wrap: anywhere; font: 14px/1.5 ui-monospace, monospace; }
-  .foot { font-size: 14px; }
-  a { color: var(--go); }
-</style>
+<title>remote-desktop</title>
+<meta name="description" content="See and control your Windows PC from your Linux computer, on your own network.">
+<meta name="theme-color" content="#10151b">
+<link rel="icon" sizes="32x32" href="icon-32.png">
+<link rel="icon" sizes="256x256" href="icon-256.png">
+<link rel="preload" href="inter-regular.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="style.css">
+<script src="app.js" defer></script>
 </head>
 <body>
-<main>
-  <h1>My devices</h1>
-  <div id="list" aria-live="polite"></div>
-
-  <section id="install-linux" class="card" hidden>
-    <h2>Install on this laptop</h2>
-    <p>Paste this into a terminal. This page then lists your PC.</p>
-    <pre id="cmd"></pre>
-    <button id="copy">Copy command</button>
-  </section>
-
-  <section id="install-windows" class="card" hidden>
-    <h2>Install on this PC</h2>
-    <p>Run the download and choose Yes. Windows may warn that the publisher is unknown.</p>
-    <a class="button" href="dl/SideScreen.exe" download>Download for Windows</a>
-  </section>
-
-  <section id="install-other" class="card" hidden>
-    <h2>Open this page on your PC or laptop</h2>
-    <p>SideScreen runs on Windows and Linux.</p>
-  </section>
-
-  <p id="allow" class="foot" hidden>Already installed? If your browser asked about devices on your local network, allow it for this page, or <a href="sidescreen://open">open SideScreen directly</a>.</p>
+<header>
+  <img src="icon-256.png" alt="" width="32" height="32">
+  <h1>remote-desktop</h1>
+</header>
+<main id="main" aria-live="polite">
+  <noscript>This page needs JavaScript to talk to the app on this computer.</noscript>
 </main>
-<script>
-const AGENT = "http://127.0.0.1:47821";
-const $ = id => document.getElementById(id);
-const os = /Android|iPhone|iPad/.test(navigator.userAgent) ? "other" : /Windows/.test(navigator.userAgent) ? "windows" : /Linux|X11/.test(navigator.userAgent) ? "linux" : "other";
-let last = "";
-
-$("cmd").textContent = `curl -fsSL ${location.origin}/install.sh | sh`;
-$("copy").onclick = async () => {
-  try { await navigator.clipboard.writeText($("cmd").textContent); $("copy").textContent = "Copied"; }
-  catch { getSelection().selectAllChildren($("cmd")); $("copy").textContent = "Press Ctrl+C to copy"; }
-  setTimeout(() => $("copy").textContent = "Copy command", 2000);
-};
-
-function card(title, text, on, button) {
-  const c = document.createElement("div"), d = document.createElement("div"), h = document.createElement("h2"), p = document.createElement("p");
-  c.className = "card device";
-  h.textContent = title;
-  p.textContent = text;
-  p.className = on ? "state on" : "state";
-  d.append(h, p);
-  c.append(d);
-  if (button) c.append(button);
-  return c;
-}
-
-async function open(button) {
-  button.disabled = true;
-  button.textContent = "Opening...";
-  try {
-    const r = await fetch(AGENT + "/open", { method: "POST" });
-    if (!r.ok) throw 0;
-  } catch { location.href = "sidescreen://open"; }
-  setTimeout(() => { last = ""; refresh(); }, 2500);
-}
-
-function show(info) {
-  const key = JSON.stringify(info);
-  if (key === last) return;
-  last = key;
-  for (const s of ["linux", "windows", "other"]) $("install-" + s).hidden = !!info || s !== os;
-  $("allow").hidden = !!info || os === "other";
-  if (!info) return $("list").replaceChildren();
-  if (info.host) return $("list").replaceChildren(card(info.name, "Ready. Open this page on your laptop to use its screen.", true));
-  const cards = info.devices.map(d => {
-    const b = document.createElement("button");
-    b.textContent = d.paired ? "Open" : "Pair";
-    b.setAttribute("aria-label", `${b.textContent} ${d.name}`);
-    b.onclick = () => open(b);
-    return card(d.name, d.online ? (d.paired ? "Online" : "Online, not paired yet") : "Not found on this network right now", d.online, b);
-  });
-  if (!cards.length) cards.push(card("No PC found", "Install SideScreen on your PC and keep it on the same network.", false));
-  $("list").replaceChildren(...cards);
-}
-
-async function refresh() {
-  try { show(await (await fetch(AGENT + "/devices")).json()); }
-  catch { show(null); }
-}
-refresh();
-setInterval(() => document.hidden || refresh(), 4000);
-</script>
+<footer>
+  <p>Your screen, keyboard and files go straight from one computer to the other, encrypted. This site never sees them.</p>
+  <nav><a href="https://github.com/Adrriii/remote-desktop">Source code</a> <a href="licences.txt">Licences</a></nav>
+</footer>
+<dialog id="ask">
+  <form method="dialog">
+    <h2></h2>
+    <p></p>
+    <div class="buttons"><button value="no" class="plain">Cancel</button><button value="yes" class="danger"></button></div>
+  </form>
+</dialog>
 </body>
 </html>

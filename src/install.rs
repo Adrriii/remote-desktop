@@ -1,188 +1,245 @@
-//! Per-user install: start at login, `sidescreen:` links, and a "send to" entry. No admin rights.
+//! Installing on the PC: for the current user only, except one firewall rule that Windows asks about.
+use crate::ui::{Action, Panel};
+use crate::{host, net, window};
 use anyhow::{Context, Result, ensure};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
+use windows::Win32::Foundation::{CloseHandle, ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
+use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, IPersistFile};
+use windows::Win32::System::Registry::{HKEY_CURRENT_USER, REG_SZ, RegDeleteKeyValueW, RegDeleteTreeW, RegSetKeyValueW};
+use windows::Win32::System::Threading::{CreateEventW, EVENT_MODIFY_STATE, GetExitCodeProcess, INFINITE, OpenEventW, SetEvent, WaitForSingleObject};
+use windows::Win32::UI::Shell::{IShellLinkW, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW, ShellLink};
+use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
+use windows::core::{HSTRING, Interface, PCWSTR, w};
 
-/// Puts this program at `to`, replacing a running older copy safely.
-fn place(to: &PathBuf) -> Result<()> {
-    let me = std::env::current_exe()?;
-    if me == *to {
+const RUN: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+const LINKS: &str = r"Software\Classes\remote-desktop";
+const APPS: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\remote-desktop";
+const NAME: &str = "remote-desktop";
+const QUIT: PCWSTR = w!(r"Local\remote-desktop-quit");
+
+fn target() -> Result<PathBuf> {
+    Ok(PathBuf::from(std::env::var_os("LOCALAPPDATA").context("no LOCALAPPDATA")?).join(r"Programs\remote-desktop\remote-desktop.exe"))
+}
+
+fn shortcuts() -> Result<[PathBuf; 2]> {
+    let w = PathBuf::from(std::env::var_os("APPDATA").context("no APPDATA")?).join(r"Microsoft\Windows");
+    Ok([w.join(r"SendTo\Laptop (remote-desktop).lnk"), w.join(r"Start Menu\Programs\remote-desktop.lnk")])
+}
+
+fn set(key: &str, name: &str, value: &str) -> Result<()> {
+    let v: Vec<u16> = value.encode_utf16().chain([0]).collect();
+    let r = unsafe { RegSetKeyValueW(HKEY_CURRENT_USER, &HSTRING::from(key), &HSTRING::from(name), REG_SZ.0, Some(v.as_ptr().cast()), v.len() as u32 * 2) };
+    ensure!(r == ERROR_SUCCESS, "Windows settings could not be saved ({}).", r.0);
+    Ok(())
+}
+
+/// Whether the PC app runs for this user.
+pub fn running() -> bool {
+    unsafe { OpenEventW(EVENT_MODIFY_STATE, false, QUIT).map(|e| CloseHandle(e)).is_ok() }
+}
+
+fn quit_running() {
+    unsafe {
+        if let Ok(e) = OpenEventW(EVENT_MODIFY_STATE, false, QUIT) {
+            let _ = SetEvent(e);
+            let _ = CloseHandle(e);
+        }
+    }
+    for _ in 0..40 {
+        if !running() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
+pub fn wait_for_quit() {
+    unsafe {
+        if let Ok(e) = CreateEventW(None, true, false, QUIT) {
+            WaitForSingleObject(e, INFINITE);
+            window::quit();
+            // The tray normally ends the program; this is for when it cannot.
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            std::process::exit(0);
+        }
+    }
+}
+
+/// Runs a Windows tool with administrator rights, after Windows has asked the person.
+fn elevated(tool: PCWSTR, args: &str) -> Result<u32> {
+    let args = HSTRING::from(args);
+    let mut i = SHELLEXECUTEINFOW { cbSize: size_of::<SHELLEXECUTEINFOW>() as u32, fMask: SEE_MASK_NOCLOSEPROCESS, lpVerb: w!("runas"), lpFile: tool, lpParameters: PCWSTR(args.as_ptr()), nShow: SW_HIDE.0, ..Default::default() };
+    unsafe {
+        ShellExecuteExW(&mut i)?;
+        WaitForSingleObject(i.hProcess, INFINITE);
+        let mut code = 1;
+        GetExitCodeProcess(i.hProcess, &mut code)?;
+        let _ = CloseHandle(i.hProcess);
+        Ok(code)
+    }
+}
+
+fn has_rule() -> bool {
+    let mut c = Command::new("netsh");
+    std::os::windows::process::CommandExt::creation_flags(&mut c, 0x0800_0000); // no console window
+    c.args(["advfirewall", "firewall", "show", "rule", &format!("name={NAME}")]).output().is_ok_and(|o| o.status.success())
+}
+
+/// Lets laptops on the same network, or on Tailscale, reach this program and nothing else.
+fn open_firewall(exe: &Path) -> Result<()> {
+    if has_rule() || net::listen_on() == "127.0.0.1" {
         return Ok(());
     }
+    let rule = format!("advfirewall firewall add rule name={NAME} dir=in action=allow program=\"{}\" profile=any remoteip=localsubnet,100.64.0.0/10", exe.display());
+    let code = elevated(w!("netsh.exe"), &rule).map_err(|_| anyhow::anyhow!("Windows needs your permission so your laptop can reach this PC. Run the installer again and choose Yes."))?;
+    ensure!(code == 0, "Windows did not accept the firewall rule (code {code}).");
+    Ok(())
+}
+
+/// Puts this program at `to`. A running program can be renamed but not overwritten.
+fn place(to: &Path) -> Result<()> {
+    let me = std::env::current_exe()?;
     std::fs::create_dir_all(to.parent().context("no folder")?)?;
-    // A running program can be renamed but not overwritten.
     let old = to.with_extension("old");
     let _ = std::fs::remove_file(&old);
     if to.exists() {
         std::fs::rename(to, &old)?;
     }
-    std::fs::copy(&me, to)?;
+    std::fs::copy(&me, to).context("The program could not be copied into place.")?;
     let _ = std::fs::remove_file(&old);
     Ok(())
 }
 
-#[cfg(windows)]
-mod os {
-    use super::*;
-    use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
-    use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, IPersistFile};
-    use windows::Win32::System::Registry::{HKEY_CURRENT_USER, REG_SZ, RegDeleteKeyValueW, RegDeleteTreeW, RegSetKeyValueW};
-    use windows::Win32::System::Threading::{CreateEventW, INFINITE, SetEvent, WaitForSingleObject};
-    use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
-    use windows::Win32::UI::WindowsAndMessaging::*;
-    use windows::core::{HSTRING, Interface};
-
-    const RUN: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
-    const LINKS: &str = r"Software\Classes\sidescreen";
-    const APPS: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\SideScreen";
-    const QUIT: &str = r"Local\SideScreenQuit";
-
-    fn target() -> Result<PathBuf> {
-        Ok(PathBuf::from(std::env::var_os("LOCALAPPDATA").context("no LOCALAPPDATA")?).join(r"Programs\SideScreen\SideScreen.exe"))
+fn install() -> Result<()> {
+    let exe = target()?;
+    quit_running();
+    place(&exe)?;
+    open_firewall(&exe)?;
+    let e = exe.display();
+    set(RUN, NAME, &format!("\"{e}\" host"))?;
+    set(LINKS, "", "URL:remote-desktop")?;
+    set(LINKS, "URL Protocol", "")?;
+    set(&format!(r"{LINKS}\shell\open\command"), "", &format!("\"{e}\" \"%1\""))?;
+    let size = std::fs::metadata(&exe)?.len() / 1024;
+    for (k, v) in [("DisplayName", NAME.into()), ("DisplayVersion", env!("CARGO_PKG_VERSION").into()), ("Publisher", "adri-web.dev".into()), ("DisplayIcon", e.to_string()), ("UninstallString", format!("\"{e}\" uninstall")), ("Comments", format!("{size} KB"))] {
+        set(APPS, k, &v)?;
     }
-
-    fn send_to() -> Result<PathBuf> {
-        Ok(PathBuf::from(std::env::var_os("APPDATA").context("no APPDATA")?).join(r"Microsoft\Windows\SendTo\Laptop (SideScreen).lnk"))
-    }
-
-    fn set(key: &str, name: &str, value: &str) -> Result<()> {
-        let v: Vec<u16> = value.encode_utf16().chain([0]).collect();
-        let r = unsafe { RegSetKeyValueW(HKEY_CURRENT_USER, &HSTRING::from(key), &HSTRING::from(name), REG_SZ.0, Some(v.as_ptr().cast()), v.len() as u32 * 2) };
-        ensure!(r == ERROR_SUCCESS, "registry: {r:?}");
-        Ok(())
-    }
-
-    pub fn say(text: &str, style: MESSAGEBOX_STYLE) -> MESSAGEBOX_RESULT {
-        unsafe { MessageBoxW(None, &HSTRING::from(text), &HSTRING::from("SideScreen"), style | MB_SETFOREGROUND) }
-    }
-
-    /// Ends the running host, if any, by asking it to leave.
-    pub fn quit_running() {
-        unsafe {
-            if let Ok(e) = CreateEventW(None, true, false, &HSTRING::from(QUIT)) {
-                let _ = SetEvent(e);
-                std::thread::sleep(std::time::Duration::from_millis(600));
-                let _ = windows::Win32::Foundation::CloseHandle(e);
-            }
-        }
-    }
-
-    pub fn wait_for_quit() {
-        unsafe {
-            if let Ok(e) = CreateEventW(None, true, false, &HSTRING::from(QUIT)) {
-                WaitForSingleObject(e, INFINITE);
-                std::process::exit(0);
-            }
-        }
-    }
-
-    /// Double-clicking the download lands here.
-    pub fn start() -> Result<bool> {
-        if std::env::current_exe()? == target()? {
-            return Ok(false);
-        }
-        if say("Install SideScreen for your user account?\n\nIt starts when you log in and lets laptops you pair with a PIN show and control this PC over your local network.\n\nIf Windows asks about network access, allow it on private networks.", MB_YESNO | MB_ICONQUESTION) == IDYES {
-            install()?;
-            say("SideScreen is running.\n\nNow open it on your laptop: this PC will show a PIN to type there.", MB_OK | MB_ICONINFORMATION);
-        }
-        Ok(true)
-    }
-
-    pub fn install() -> Result<()> {
-        let exe = target()?;
-        quit_running();
-        place(&exe)?;
-        let e = exe.display();
-        set(RUN, "SideScreen", &format!("\"{e}\" host"))?;
-        set(LINKS, "", "URL:SideScreen")?;
-        set(LINKS, "URL Protocol", "")?;
-        set(&format!(r"{LINKS}\shell\open\command"), "", &format!("\"{e}\" \"%1\""))?;
-        for (k, v) in [("DisplayName", "SideScreen".into()), ("DisplayVersion", env!("CARGO_PKG_VERSION").into()), ("DisplayIcon", e.to_string()), ("UninstallString", format!("\"{e}\" uninstall"))] {
-            set(APPS, k, &v)?;
-        }
-        unsafe {
-            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        for (path, args) in shortcuts()?.iter().zip(["send", "host"]) {
             let l: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
             l.SetPath(&HSTRING::from(exe.as_os_str()))?;
-            l.SetArguments(&HSTRING::from("send"))?;
-            l.cast::<IPersistFile>()?.Save(&HSTRING::from(send_to()?.as_os_str()), true)?;
+            l.SetArguments(&HSTRING::from(args))?;
+            l.cast::<IPersistFile>()?.Save(&HSTRING::from(path.as_os_str()), true)?;
         }
-        Command::new(&exe).arg("host").spawn()?;
-        Ok(())
     }
-
-    pub fn uninstall() -> Result<()> {
-        if say("Remove SideScreen from this PC?\n\nPaired laptops will no longer be able to connect.", MB_YESNO | MB_ICONQUESTION) != IDYES {
-            return Ok(());
-        }
-        quit_running();
-        unsafe {
-            let r = RegDeleteKeyValueW(HKEY_CURRENT_USER, &HSTRING::from(RUN), &HSTRING::from("SideScreen"));
-            ensure!(r == ERROR_SUCCESS || r == ERROR_FILE_NOT_FOUND, "registry: {r:?}");
-            let _ = RegDeleteTreeW(HKEY_CURRENT_USER, &HSTRING::from(LINKS));
-            let _ = RegDeleteTreeW(HKEY_CURRENT_USER, &HSTRING::from(APPS));
-        }
-        let _ = std::fs::remove_file(send_to()?);
-        let _ = std::fs::remove_file(crate::net::data_dir().join("peers"));
-        say(&format!("SideScreen is removed.\n\nThe program file itself can be deleted now:\n{}", target()?.display()), MB_OK | MB_ICONINFORMATION);
-        Ok(())
-    }
+    Command::new(&exe).arg("host").spawn().context("The program could not be started.")?;
+    Ok(())
 }
 
-#[cfg(target_os = "linux")]
-mod os {
-    use super::*;
-    use crate::net::home;
-
-    fn data() -> PathBuf {
-        std::env::var_os("XDG_DATA_HOME").map(PathBuf::from).unwrap_or_else(|| home().join(".local/share"))
-    }
-    fn config() -> PathBuf {
-        std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).unwrap_or_else(|| home().join(".config"))
-    }
-    fn files() -> [PathBuf; 3] {
-        [data().join("applications/sidescreen.desktop"), data().join("applications/sidescreen-send.desktop"), config().join("autostart/sidescreen-agent.desktop")]
-    }
-
-    fn quiet(cmd: &str, args: &[&str]) {
-        let _ = Command::new(cmd).args(args).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status();
-    }
-
-    pub fn install() -> Result<()> {
-        let exe = home().join(".local/bin/sidescreen");
-        place(&exe)?;
-        let e = exe.to_str().filter(|e| !e.contains(['"', '\\', '$', '`', '%'])).context("your home folder's path has characters menu entries cannot hold")?;
-        let texts = [
-            format!("[Desktop Entry]\nType=Application\nName=SideScreen\nComment=Show and control your PC\nExec=\"{e}\" %u\nIcon=video-display\nCategories=Network;RemoteAccess;\nMimeType=x-scheme-handler/sidescreen;\nStartupWMClass=sidescreen\n"),
-            format!("[Desktop Entry]\nType=Application\nName=Send to PC (SideScreen)\nExec=\"{e}\" send %F\nIcon=document-send\nNoDisplay=true\nMimeType=application/octet-stream;\n"),
-            format!("[Desktop Entry]\nType=Application\nName=SideScreen link for the web page\nExec=\"{e}\" agent\nNoDisplay=true\n"),
-        ];
-        for (p, t) in files().iter().zip(texts) {
-            std::fs::create_dir_all(p.parent().context("no folder")?)?;
-            std::fs::write(p, t)?;
+/// Runs `job` behind a progress view, then shows how it went.
+fn with_progress(ask: Panel, done: Panel, job: fn() -> Result<()>) {
+    let (_, t) = window::open(ask, move |a, shown| {
+        if a != Action::Go {
+            return true;
         }
-        let apps = data().join("applications");
-        quiet("update-desktop-database", &[&apps.to_string_lossy()]);
-        quiet("xdg-mime", &["default", "sidescreen.desktop", "x-scheme-handler/sidescreen"]);
-        // Its own process group, so closing this terminal leaves it running.
-        let mut c = Command::new(&exe);
-        std::os::unix::process::CommandExt::process_group(&mut c, 0);
-        c.arg("agent").stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn()?;
-        println!("SideScreen is installed. Open it from your app menu, or run: {e}");
-        Ok(())
-    }
-
-    pub fn uninstall() -> Result<()> {
-        for p in files() {
-            let _ = std::fs::remove_file(p);
-        }
-        let _ = std::fs::remove_file(crate::net::data_dir().join("peers"));
-        let exe = home().join(".local/bin/sidescreen");
-        let _ = std::fs::remove_file(&exe);
-        println!("SideScreen is removed. Log out to end the background link.");
-        ensure!(!exe.exists(), "could not delete {}", exe.display());
-        Ok(())
-    }
+        let (shown, done) = (shown.clone(), done.clone());
+        shown.set(Panel::Installing);
+        std::thread::spawn(move || {
+            shown.set(match job() {
+                Ok(()) => done,
+                Err(e) => Panel::Failed(e.to_string()),
+            })
+        });
+        false
+    });
+    let _ = t.join();
 }
 
-pub use os::*;
+/// Double-clicking the download lands here. False when this already is the installed program.
+pub fn start() -> Result<bool> {
+    if std::env::current_exe()? == target()? {
+        return Ok(false);
+    }
+    host::dpi_aware();
+    with_progress(Panel::Install, Panel::Installed, install);
+    Ok(true)
+}
+
+fn remove() -> Result<()> {
+    quit_running();
+    if has_rule() {
+        // Declining only leaves an unused rule behind.
+        let _ = elevated(w!("netsh.exe"), &format!("advfirewall firewall delete rule name={NAME}"));
+    }
+    unsafe {
+        let r = RegDeleteKeyValueW(HKEY_CURRENT_USER, &HSTRING::from(RUN), &HSTRING::from(NAME));
+        ensure!(r == ERROR_SUCCESS || r == ERROR_FILE_NOT_FOUND, "Windows settings could not be changed ({}).", r.0);
+        let _ = RegDeleteTreeW(HKEY_CURRENT_USER, &HSTRING::from(LINKS));
+        let _ = RegDeleteTreeW(HKEY_CURRENT_USER, &HSTRING::from(APPS));
+    }
+    for s in shortcuts()? {
+        let _ = std::fs::remove_file(s);
+    }
+    // Its settings and pairings, only at their usual place. The program needs a moment to let go of them.
+    if std::env::var_os("REMOTE_DESKTOP_DIR").is_none() {
+        for _ in 0..15 {
+            if std::fs::remove_dir_all(net::data_dir()).is_ok() || !net::data_dir().exists() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+    }
+    Ok(())
+}
+
+/// The program cannot delete itself while it runs, so a short-lived helper does.
+fn delete_program_soon() -> Result<()> {
+    let exe = target()?;
+    let mut c = Command::new("cmd");
+    std::os::windows::process::CommandExt::creation_flags(&mut c, 0x0800_0000);
+    std::os::windows::process::CommandExt::raw_arg(&mut c, format!("/c ping -n 3 127.0.0.1 >nul & del \"{0}\" & rmdir \"{1}\" || (ping -n 4 127.0.0.1 >nul & rmdir \"{1}\")", exe.display(), exe.parent().context("no folder")?.display()));
+    c.current_dir(std::env::temp_dir()).spawn()?;
+    Ok(())
+}
+
+/// Installs, updates and removes for real, leaving out only what needs administrator rights.
+#[cfg(feature = "dev")]
+pub fn trial() -> Result<()> {
+    use std::io::{Read, Write};
+    ensure!(!target()?.exists() && !running(), "remote-desktop is installed here, so this would disturb it");
+    ensure!(!net::data_dir().exists(), "there are settings here, which removing would delete");
+    // Set before any other thread exists; the started program inherits it.
+    unsafe { std::env::set_var("REMOTE_DESKTOP_TRIAL", "1") };
+    let ask = || -> Result<String> {
+        let mut s = std::net::TcpStream::connect(("127.0.0.1", crate::agent::PORT))?;
+        write!(s, "GET /devices HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nOrigin: {}\r\n\r\n", crate::agent::PORT, crate::agent::SITE)?;
+        let mut t = String::new();
+        s.read_to_string(&mut t)?;
+        Ok(t.lines().last().unwrap_or("").into())
+    };
+    let mut result = Ok(());
+    for what in ["installed", "updated while running"] {
+        result = result.and_then(|_| install()).and_then(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(1500));
+            println!("{what}: running {}, shortcuts {:?}, page gets {}", running(), shortcuts()?.map(|s| s.exists()), ask()?);
+            ensure!(running(), "not running");
+            Ok(())
+        });
+    }
+    let removed = remove();
+    std::thread::sleep(std::time::Duration::from_millis(1500));
+    println!("removed: running {}, settings {}, shortcuts {:?}, page {}", running(), net::data_dir().exists(), shortcuts()?.map(|s| s.exists()), if ask().is_ok() { "STILL ANSWERS" } else { "gets no answer" });
+    delete_program_soon()?;
+    result.and(removed)
+}
+
+pub fn uninstall() -> Result<()> {
+    host::dpi_aware();
+    with_progress(Panel::Remove, Panel::Removed, remove);
+    if !shortcuts()?[0].exists() {
+        delete_program_soon()?;
+    }
+    Ok(())
+}

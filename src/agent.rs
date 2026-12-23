@@ -22,18 +22,40 @@ fn json(s: &str) -> String {
 }
 
 fn devices() -> String {
-    let online = net::discover(Duration::from_millis(300)).unwrap_or_default();
-    let mine = net::my_id().unwrap_or_default();
     let peers = net::peers();
+    let start = format!("{{\"version\":\"{}\",\"name\":{},\"host\":{}", env!("CARGO_PKG_VERSION"), json(&net::my_name()), cfg!(windows));
+    if cfg!(windows) {
+        // Laptops connect to this PC; there is nothing here to open.
+        let names: Vec<String> = peers.iter().map(|p| format!("{{\"id\":\"{}\",\"name\":{}}}", net::hex(&p.id), json(&p.name))).collect();
+        let viewer = crate::stream::current().map_or("null".into(), |s| json(&s.name));
+        return format!("{start},\"viewer\":{viewer},\"paired\":[{}],\"devices\":[]}}", names.join(","));
+    }
+    let found = net::discover(Duration::from_millis(300)).unwrap_or_default();
     let row = |id: &net::Id, name: &str, paired: bool, on: bool| format!("{{\"id\":\"{}\",\"name\":{},\"paired\":{paired},\"online\":{on}}}", net::hex(id), json(name));
-    // On the PC the paired entries are laptops, which only connect to it and are never hosts.
-    let mut rows: Vec<String> = if cfg!(windows) { vec![] } else { peers.iter().map(|p| row(&p.id, &p.name, true, online.iter().any(|(id, ..)| *id == p.id))).collect() };
-    rows.extend(online.iter().filter(|(id, ..)| *id != mine && !peers.iter().any(|p| p.id == *id)).map(|(id, name, _)| row(id, name, false, true)));
-    format!("{{\"version\":\"{}\",\"name\":{},\"host\":{},\"devices\":[{}]}}", env!("CARGO_PKG_VERSION"), json(&net::my_name()), cfg!(windows), rows.join(","))
+    let mut rows: Vec<String> = peers.iter().map(|p| row(&p.id, &p.name, true, crate::client::online(p, &found))).collect();
+    rows.extend(found.iter().filter(|(id, ..)| !peers.iter().any(|p| p.id == *id)).map(|(id, name, _)| row(id, name, false, true)));
+    format!("{start},\"devices\":[{}]}}", rows.join(","))
+}
+
+/// `key` from a query string, percent-decoded.
+fn query(path: &str, key: &str) -> Option<String> {
+    let v = path.split_once('?')?.1.split('&').find_map(|p| p.strip_prefix(key)?.strip_prefix('='))?;
+    let (b, mut out, mut i) = (v.as_bytes(), Vec::new(), 0);
+    while i < b.len() {
+        let hex = (b[i] == b'%').then(|| v.get(i + 1..i + 3)).flatten().and_then(|h| u8::from_str_radix(h, 16).ok());
+        out.push(hex.unwrap_or(b[i]));
+        i += if hex.is_some() { 3 } else { 1 };
+    }
+    String::from_utf8(out).ok()
+}
+
+/// An IP address or a computer name, with or without a port.
+fn is_address(a: &str) -> bool {
+    a.len() < 254 && a.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '[') && a.chars().all(|c| c.is_ascii_alphanumeric() || ".-_:[]%".contains(c))
 }
 
 /// What to answer: status line and body. `open` starts the viewer.
-fn answer(request: &str, open: &dyn Fn() -> Result<()>) -> (&'static str, String) {
+fn answer(request: &str, open: &dyn Fn(Option<net::Id>, Option<String>) -> Result<()>) -> (&'static str, String) {
     let mut lines = request.lines();
     let first = lines.next().unwrap_or("");
     let header = |name: &str| request.lines().skip(1).filter_map(|l| l.split_once(':')).find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.trim());
@@ -42,18 +64,35 @@ fn answer(request: &str, open: &dyn Fn() -> Result<()>) -> (&'static str, String
     if header("origin") != Some(SITE) || !host_ok {
         return ("403 Forbidden", String::new());
     }
-    match first.split(' ').take(2).collect::<Vec<_>>()[..] {
-        ["OPTIONS", _] => ("204 No Content", String::new()),
-        ["GET", "/devices"] => ("200 OK", devices()),
-        ["POST", "/open"] if !cfg!(windows) => match open() {
-            Ok(()) => ("200 OK", "{}".into()),
-            Err(e) => ("500 Error", format!("{{\"error\":{}}}", json(&e.to_string()))),
+    let (method, path) = match first.split(' ').take(2).collect::<Vec<_>>()[..] {
+        [m, p] => (m, p),
+        _ => return ("400 Bad Request", String::new()),
+    };
+    let id = query(path, "id").and_then(|s| net::unhex(&s));
+    let done = |r: Result<()>| match r {
+        Ok(()) => ("200 OK", "{}".into()),
+        Err(e) => ("500 Error", format!("{{\"error\":{}}}", json(&e.to_string()))),
+    };
+    match (method, path.split('?').next().unwrap_or("")) {
+        ("OPTIONS", _) => ("204 No Content", String::new()),
+        ("GET", "/devices") => ("200 OK", devices()),
+        ("POST", "/open") if !cfg!(windows) => match query(path, "address") {
+            Some(a) if !is_address(&a) => done(Err(anyhow::anyhow!("That is not an address. It looks like 192.168.1.20 or a computer name."))),
+            a => done(open(id, a)),
         },
+        ("POST", "/forget") if id.is_some() => {
+            // A computer that is no longer paired does not stay connected either.
+            if let Some(s) = crate::stream::current().filter(|s| Some(s.id) == id) {
+                s.end();
+            }
+            done(net::forget_peer(&id.unwrap_or_default()))
+        }
+        ("POST", "/rename") if id.is_some() => done(net::rename_peer(&id.unwrap_or_default(), &query(path, "name").unwrap_or_default())),
         _ => ("404 Not Found", String::new()),
     }
 }
 
-fn handle(mut s: TcpStream, open: &dyn Fn() -> Result<()>) -> Result<()> {
+fn handle(mut s: TcpStream, open: &dyn Fn(Option<net::Id>, Option<String>) -> Result<()>) -> Result<()> {
     s.set_read_timeout(Some(Duration::from_secs(2)))?;
     let (mut buf, mut n) = ([0; 8192], 0);
     while n < buf.len() && !buf[..n].windows(4).any(|w| w == b"\r\n\r\n") {
@@ -71,10 +110,18 @@ fn handle(mut s: TcpStream, open: &dyn Fn() -> Result<()>) -> Result<()> {
     Ok(())
 }
 
-pub fn run(open: impl Fn() -> Result<()> + Send + Sync + 'static) -> Result<()> {
+pub fn run(open: impl Fn(Option<net::Id>, Option<String>) -> Result<()> + Send + Sync + 'static) -> Result<()> {
     let l = TcpListener::bind(("127.0.0.1", PORT))?;
     let open = std::sync::Arc::new(open);
     for s in l.incoming().flatten() {
+        // Updated since it started: the new program takes over, and the page asks again.
+        #[cfg(target_os = "linux")]
+        if std::env::current_exe().is_ok_and(|p| p.to_string_lossy().ends_with(" (deleted)")) {
+            drop(s);
+            let e = std::os::unix::process::CommandExt::exec(std::process::Command::new(crate::program()?).arg("agent"));
+            eprintln!("{e}");
+            continue;
+        }
         let open = open.clone();
         std::thread::spawn(move || handle(s, &*open));
     }
@@ -87,12 +134,16 @@ mod tests {
 
     #[test]
     fn only_our_page_gets_in() {
-        let ask = |origin: &str, host: &str, line: &str| answer(&format!("{line} HTTP/1.1\r\nHost: {host}\r\nOrigin: {origin}\r\n\r\n"), &|| Ok(())).0;
+        let ask = |origin: &str, host: &str, line: &str| answer(&format!("{line} HTTP/1.1\r\nHost: {host}\r\nOrigin: {origin}\r\n\r\n"), &|_, _| Ok(())).0;
         assert_eq!(ask(SITE, "127.0.0.1:47821", "OPTIONS /devices"), "204 No Content");
         assert_eq!(ask("https://evil.example", "127.0.0.1:47821", "GET /devices"), "403 Forbidden");
         assert_eq!(ask("https://remote.adri-web.dev.evil.example", "127.0.0.1:47821", "POST /open"), "403 Forbidden");
         assert_eq!(ask(SITE, "evil.example:47821", "POST /open"), "403 Forbidden");
-        assert_eq!(answer("GET /devices HTTP/1.1\r\nHost: 127.0.0.1:47821\r\n\r\n", &|| Ok(())).0, "403 Forbidden");
+        assert_eq!(answer("GET /devices HTTP/1.1\r\nHost: 127.0.0.1:47821\r\n\r\n", &|_, _| Ok(())).0, "403 Forbidden");
+        assert_eq!(ask(SITE, "127.0.0.1:47821", "POST /open?address=192.168.1.20"), if cfg!(windows) { "404 Not Found" } else { "200 OK" });
+        assert!(is_address("office-pc.local:47820") && is_address("[fe80::1]:47820"));
+        assert!(!is_address("--help") && !is_address("a b") && !is_address(""));
+        assert_eq!(query("/rename?id=00ff&name=Caf%C3%A9%20%26%20co", "name").as_deref(), Some("Café & co"));
         assert_eq!(json("a\"<b>\\"), "\"a\\\"\\u003cb\\u003e\\\\\"");
     }
 }

@@ -1,30 +1,56 @@
 //! Viewer logic without any window: finds the PC, pairs, stays connected, decodes the picture.
 use crate::codec::{Canvas, Frame, Rect, decode};
 use crate::net::{self, Dialed, Inbox, Outbox, both, to_host, to_viewer};
-use anyhow::{Context, Result, ensure};
+use crate::stream::ALL;
+use crate::ui::Stage;
+use anyhow::{Context, Result, anyhow, ensure};
 use rayon::prelude::*;
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+#[derive(Clone, Copy, Default, Debug, PartialEq)]
+pub struct Stats {
+    pub fps: f32,
+    pub mb_s: f32,
+    pub delay_ms: f32,
+    pub worst_ms: f32,
+    pub link_mb_s: f32,
+    pub motion: f32,
+}
 
 pub struct View {
+    pub stage: Stage,
+    /// A real picture has been shown, so states can be drawn over it.
+    pub seen: bool,
+    pub host: String,
+    /// Name and size of each screen.
+    pub screens: Vec<(String, String)>,
+    pub screen: u8,
+    /// Screen chosen here by name, asked for again after a reconnect.
+    pub chosen: Option<String>,
     pub frame: Frame,
     /// Areas changed since the window last took them.
     pub damage: Vec<Rect>,
     /// Frame to acknowledge once shown.
     pub ack: Option<u32>,
-    /// Shown over the picture when set.
-    pub status: Option<String>,
-    /// Waiting for the PIN to be typed.
-    pub ask_pin: bool,
-    pub stats: String,
+    pub stats: Stats,
+    pub note: Option<String>,
     pub pointer: (bool, i32, i32),
     pub pointer_new: bool,
     /// width, height, hot x, hot y, pixels
     pub shape: Option<(usize, usize, i32, i32, Vec<u32>)>,
     pub clipboard: Option<String>,
+    /// Picture checks done, and how many failed.
     pub checks: (u32, u32),
+}
+
+impl View {
+    fn index_of_chosen(&self) -> Option<u8> {
+        let c = self.chosen.as_ref()?;
+        if c.is_empty() { Some(ALL) } else { self.screens.iter().position(|s| s.0 == *c).map(|i| i as u8) }
+    }
 }
 
 pub struct Client {
@@ -34,30 +60,40 @@ pub struct Client {
     pub wake: Box<dyn Fn() + Send + Sync>,
     /// Another device has the screen; stay away until asked back.
     pub paused: AtomicBool,
+    /// The one PC to connect to, when a particular one was asked for.
+    target: Option<net::Id>,
+    /// Address typed by the person, tried before searching.
+    address: Mutex<Option<String>>,
+    /// Started for one address, so no other PC is opened in its place.
+    only_address: AtomicBool,
     pin: Mutex<Option<String>>,
     pin_cv: Condvar,
 }
 
-fn fnv(px: &[u32]) -> u64 {
-    // Rows are hashed in parallel, then combined in order.
-    let parts: Vec<u64> = px.par_chunks(1 << 16).map(|c| c.iter().fold(0xcbf2_9ce4_8422_2325, |h, &p| (h ^ p as u64).wrapping_mul(0x100_0000_01b3))).collect();
-    parts.iter().fold(0xcbf2_9ce4_8422_2325, |h, &p| (h ^ p).wrapping_mul(0x100_0000_01b3).rotate_left(17))
-}
-
 pub fn picture_hash(f: &Frame) -> u64 {
-    fnv(&f.px)
+    // Parts are hashed in parallel, then combined in order.
+    const START: u64 = 0xcbf2_9ce4_8422_2325;
+    const PRIME: u64 = 0x100_0000_01b3;
+    let parts: Vec<u64> = f.px.par_chunks(1 << 16).map(|c| c.iter().fold(START, |h, &p| (h ^ p as u64).wrapping_mul(PRIME))).collect();
+    parts.iter().fold(START, |h, &p| (h ^ p).wrapping_mul(PRIME).rotate_left(17))
 }
 
 impl Client {
-    pub fn new(wake: Box<dyn Fn() + Send + Sync>) -> Arc<Self> {
+    pub fn new(target: Option<net::Id>, wake: Box<dyn Fn() + Send + Sync>) -> Arc<Self> {
+        let known = net::peers().into_iter().find(|p| target.is_none_or(|t| t == p.id));
         Arc::new(Client {
             view: Mutex::new(View {
-                frame: Frame::new(1920, 1200),
+                stage: known.map_or(Stage::Finding(false), |p| Stage::Connecting(p.name, false)),
+                seen: false,
+                host: String::new(),
+                screens: vec![],
+                screen: 0,
+                chosen: None,
+                frame: Frame::new(1, 1),
                 damage: vec![],
                 ack: None,
-                status: Some("Looking for your PC...".into()),
-                ask_pin: false,
-                stats: String::new(),
+                stats: Stats::default(),
+                note: None,
                 pointer: (false, 0, 0),
                 pointer_new: false,
                 shape: None,
@@ -68,6 +104,9 @@ impl Client {
             audio: AtomicBool::new(false),
             wake,
             paused: AtomicBool::new(false),
+            target,
+            address: Mutex::new(None),
+            only_address: AtomicBool::new(false),
             pin: Mutex::new(None),
             pin_cv: Condvar::new(),
         })
@@ -77,96 +116,165 @@ impl Client {
         self.out.lock().unwrap().urgent(kind, body.to_vec());
     }
 
+    /// Shows a screen of the PC, or `ALL`.
+    pub fn choose_screen(&self, i: u8) {
+        let mut v = self.view.lock().unwrap();
+        // Empty stands for all of them.
+        v.chosen = if i == ALL { Some(String::new()) } else { v.screens.get(i as usize).map(|s| s.0.clone()) };
+        drop(v);
+        self.send(to_host::SCREEN, &[i]);
+    }
+
     pub fn enter_pin(&self, pin: String) {
         *self.pin.lock().unwrap() = Some(pin);
         self.pin_cv.notify_all();
     }
 
-    fn status(&self, s: &str) {
+    pub fn enter_address(&self, a: String) {
+        *self.address.lock().unwrap() = Some(a);
+        self.show_waiting(false);
+    }
+
+    fn show(&self, s: Stage) {
         let mut v = self.view.lock().unwrap();
-        if v.status.as_deref() != Some(s) {
-            v.status = Some(s.into());
+        if v.stage != s {
+            v.stage = s;
             drop(v);
             (self.wake)();
         }
     }
 
-    /// Runs forever. `host` skips discovery.
-    pub fn run(self: &Arc<Self>, host: Option<String>) {
-        let mut note = String::new();
+    pub fn note(&self, text: String) {
+        self.view.lock().unwrap().note = Some(text);
+        (self.wake)();
+    }
+
+    fn peers(&self) -> Vec<net::Peer> {
+        let mut p = net::peers();
+        p.retain(|p| self.target.is_none_or(|t| t == p.id));
+        p
+    }
+
+    /// Searching, or reconnecting when a picture was already up.
+    fn show_waiting(&self, slow: bool) {
+        let known = self.peers().into_iter().next().map(|p| p.name);
+        let s = {
+            let v = self.view.lock().unwrap();
+            match known {
+                _ if v.seen => Stage::Lost(v.host.clone()),
+                Some(name) => Stage::Connecting(name, slow),
+                None => Stage::Finding(slow),
+            }
+        };
+        self.show(s);
+    }
+
+    /// Runs forever. `address` skips the search.
+    pub fn run(self: &Arc<Self>, address: Option<String>) {
+        if let Some(a) = &address {
+            self.only_address.store(true, Relaxed);
+            self.show(Stage::Connecting(a.clone(), false));
+        }
+        *self.address.lock().unwrap() = address;
+        let mut wrong: Option<String> = None;
+        let mut searching = Instant::now();
         loop {
             while self.paused.load(Relaxed) {
-                self.status("Your PC is now shown on another device.\nPress Enter to bring it back here.");
-                std::thread::sleep(Duration::from_millis(100));
+                std::thread::sleep(Duration::from_millis(50));
             }
-            match self.once(host.as_deref(), &note) {
-                Ok(n) => note = n,
-                Err(e) => {
-                    eprintln!("{e:#}");
-                    note.clear();
-                    self.status("Reconnecting to your PC...");
-                    std::thread::sleep(Duration::from_millis(400));
+            match self.once(&mut wrong) {
+                Ok(true) => {
+                    searching = Instant::now();
+                    continue;
                 }
+                Ok(false) => {}
+                Err(e) => eprintln!("{e:#}"),
+            }
+            if !self.paused.load(Relaxed) {
+                self.show_waiting(searching.elapsed() > Duration::from_secs(6));
+                std::thread::sleep(Duration::from_millis(300));
             }
         }
     }
 
-    fn once(self: &Arc<Self>, host: Option<&str>, note: &str) -> Result<String> {
-        if let Some((peer, addr)) = locate(host)? {
-            match net::connect(addr, net::VIEW, &peer.key)? {
-                Dialed::Up(tx, rx, s) => {
-                    if peer.addr != addr.to_string() {
-                        net::save_peer(net::Peer { addr: addr.to_string(), ..peer })?;
-                    }
-                    return self.session(tx, rx, s).map(|()| String::new());
+    /// One attempt. True when something was reached, false when no PC was found.
+    fn once(self: &Arc<Self>, wrong: &mut Option<String>) -> Result<bool> {
+        let typed = self.address.lock().unwrap().clone();
+        let mut unknown = None;
+        for (peer, addr) in candidates(&self.peers(), typed.as_deref()) {
+            match net::connect(addr, net::VIEW, &peer.key) {
+                Ok(Dialed::Up(tx, rx, s)) => {
+                    remember(&peer, addr)?;
+                    self.view.lock().unwrap().host = peer.name.clone();
+                    self.session(tx, rx, s, &peer)?;
+                    return Ok(true);
                 }
-                Dialed::NotPaired => return self.pair(addr, note),
+                Ok(Dialed::NotPaired) => {
+                    unknown = Some(addr);
+                    break;
+                }
+                Err(e) => eprintln!("{addr}: {e:#}"),
             }
         }
-        let addr = match host {
-            Some(h) => resolve(h)?,
-            None => match net::discover(Duration::from_millis(700))?.first() {
-                Some((.., a)) => *a,
-                None => {
-                    self.status("Looking for your PC...\nIs SideScreen running on it, on the same network?");
-                    return Ok(note.into());
+        // A PC that forgot this laptop pairs again; without any pairing the first PC found does.
+        let addr = match (unknown, &typed) {
+            (Some(a), _) => a,
+            (None, Some(t)) => match resolve(t) {
+                Ok(a) if TcpStream::connect_timeout(&a, Duration::from_millis(1500)).is_ok() => a,
+                _ if self.only_address.load(Relaxed) => {
+                    if self.view.lock().unwrap().seen {
+                        return Ok(false);
+                    }
+                    self.show(Stage::Refused(format!("Nothing answers at {t}. Trying again in a moment.")));
+                    std::thread::sleep(Duration::from_secs(3));
+                    return Ok(true);
+                }
+                _ => {
+                    // The search goes on with what discovery can see.
+                    *self.address.lock().unwrap() = None;
+                    self.note(format!("Nothing answered at {t}"));
+                    return Ok(false);
                 }
             },
+            (None, None) if self.peers().is_empty() => match net::discover(Duration::from_millis(700)).unwrap_or_default().iter().find(|(id, ..)| self.target.is_none_or(|t| t == *id)) {
+                Some((.., a)) => *a,
+                None => return Ok(false),
+            },
+            _ => return Ok(false),
         };
-        self.pair(addr, note)
+        self.pair(addr, wrong)?;
+        Ok(true)
     }
 
-    fn pair(&self, addr: SocketAddr, note: &str) -> Result<String> {
-        let s = match net::ask_pairing(addr) {
+    fn pair(&self, addr: SocketAddr, wrong: &mut Option<String>) -> Result<()> {
+        let (s, name) = match net::ask_pairing(addr) {
             Ok(s) => s,
             Err(e) => {
-                self.status(&format!("Your PC refused the connection.\n{e}\nTrying again..."));
+                self.show(Stage::Refused(format!("{e}. Trying again in a moment.")));
                 std::thread::sleep(Duration::from_secs(3));
-                return Ok(String::new());
+                return Ok(());
             }
         };
-        {
-            let mut v = self.view.lock().unwrap();
-            v.status = Some(format!("{note}Type the 6-digit PIN shown on your PC"));
-            v.ask_pin = true;
-        }
-        (self.wake)();
         *self.pin.lock().unwrap() = None;
+        self.show(Stage::Pin(name, wrong.take()));
         let pin = {
             let g = self.pin.lock().unwrap();
             let (mut g, _) = self.pin_cv.wait_timeout_while(g, Duration::from_secs(110), |p| p.is_none()).unwrap();
             g.take()
         };
-        self.view.lock().unwrap().ask_pin = false;
-        let Some(pin) = pin else { return Ok("The PIN expired.\n".into()) };
-        self.status("Pairing...");
-        Ok(match net::finish_pairing(s, &pin) {
-            Ok(_) => String::new(),
-            Err(e) => format!("Pairing failed: {e}.\n"),
-        })
+        let Some(pin) = pin else {
+            *wrong = Some("That PIN has expired. Your PC shows a new one.".into());
+            return Ok(());
+        };
+        self.show(Stage::Pairing);
+        if let Err(e) = net::finish_pairing(s, &pin) {
+            eprintln!("pairing: {e:#}");
+            *wrong = Some("That PIN was not right. Check your PC and try again.".into());
+        }
+        Ok(())
     }
 
-    fn session(self: &Arc<Self>, mut tx: net::Tx, mut rx: net::Rx, sock: TcpStream) -> Result<()> {
+    fn session(self: &Arc<Self>, mut tx: net::Tx, mut rx: net::Rx, sock: TcpStream, peer: &net::Peer) -> Result<()> {
         // The host pings every 500 ms, so silence means the link is gone.
         sock.set_read_timeout(Some(Duration::from_millis(2500)))?;
         let out = Arc::new(Outbox::default());
@@ -181,36 +289,49 @@ impl Client {
                 let _ = sock.shutdown(std::net::Shutdown::Both);
             })
         };
-        let r = self.receive(&mut rx, &out);
+        let r = self.receive(&mut rx, &out, peer);
         out.close();
         let _ = sock.shutdown(std::net::Shutdown::Both);
         let _ = writer.join();
         r
     }
 
-    fn receive(&self, rx: &mut net::Rx, out: &Outbox) -> Result<()> {
+    fn receive(&self, rx: &mut net::Rx, out: &Outbox, peer: &net::Peer) -> Result<()> {
         let mut groups: Vec<Vec<u8>> = Vec::new();
         let mut inbox = Inbox::default();
         let mut sound: Option<mpsc::SyncSender<Vec<u8>>> = None;
+        let mut first = true;
         loop {
             let (kind, b) = rx.recv()?;
             match kind {
                 to_viewer::HELLO => {
-                    ensure!(b.len() >= 6, "bad hello");
+                    ensure!(b.len() >= 5, "bad hello");
                     let (w, h) = (u16::from_le_bytes([b[0], b[1]]) as usize, u16::from_le_bytes([b[2], b[3]]) as usize);
-                    ensure!((1..=8192).contains(&w) && (1..=8192).contains(&h), "bad screen size");
+                    ensure!((1..=net::MAX_SIDE).contains(&w) && (1..=net::MAX_SIDE).contains(&h) && w * h <= net::MAX_PIXELS, "bad screen size");
                     groups.clear();
                     let mut v = self.view.lock().unwrap();
                     if (v.frame.w, v.frame.h) != (w, h) {
                         v.frame = Frame::new(w, h);
                     }
                     v.damage = vec![Rect { x: 0, y: 0, w, h }];
+                    v.screen = b[4];
+                    v.screens = String::from_utf8_lossy(&b[5..])
+                        .lines()
+                        .take(32)
+                        .map(|l| l.split_once('\t').unwrap_or((l, "")))
+                        .map(|(n, s)| (n.chars().take(40).collect(), s.chars().take(20).collect()))
+                        .collect();
+                    // A new connection starts on the main screen; go back to where we were.
+                    if let Some(i) = std::mem::take(&mut first).then(|| v.index_of_chosen()).flatten().filter(|i| *i != v.screen) {
+                        out.urgent(to_host::SCREEN, vec![i]);
+                    }
                 }
+                to_viewer::STATUS => self.show(Stage::Message(String::from_utf8_lossy(&b).into())),
                 to_viewer::TAKEN => {
                     self.paused.store(true, Relaxed);
+                    self.show(Stage::Taken(String::from_utf8_lossy(&b).into()));
                     return Ok(());
                 }
-                to_viewer::STATUS => self.status(&String::from_utf8_lossy(&b)),
                 to_viewer::TILES => groups.push(b),
                 to_viewer::FRAME => {
                     let id = u32::from_le_bytes(b[..].try_into().context("bad frame end")?);
@@ -219,7 +340,8 @@ impl Client {
                     let rects: Result<Vec<_>> = groups.par_iter().map(|g| decode(g, c)).collect();
                     v.damage.extend(rects?.into_iter().flatten());
                     v.ack = Some(id);
-                    v.status = None;
+                    v.stage = Stage::Live;
+                    v.seen = true;
                     drop(v);
                     groups.clear();
                     (self.wake)();
@@ -252,8 +374,12 @@ impl Client {
                     (self.wake)();
                 }
                 to_viewer::STATS => {
-                    self.view.lock().unwrap().stats = String::from_utf8_lossy(&b).into();
-                    (self.wake)();
+                    let t = String::from_utf8_lossy(&b);
+                    let n: Vec<f32> = t.split(' ').filter_map(|n| n.parse().ok()).collect();
+                    if let [fps, mb_s, delay_ms, worst_ms, link_mb_s, motion] = n[..] {
+                        self.view.lock().unwrap().stats = Stats { fps, mb_s, delay_ms, worst_ms, link_mb_s, motion };
+                        (self.wake)();
+                    }
                 }
                 to_viewer::AUDIO => {
                     let tx = sound.get_or_insert_with(speaker);
@@ -262,6 +388,12 @@ impl Client {
                         sound = None;
                     }
                 }
+                to_viewer::NOTE => self.note(String::from_utf8_lossy(&b).into()),
+                to_viewer::ADDRESSES => {
+                    let new = String::from_utf8_lossy(&b).into_owned();
+                    let valid = new.split(',').filter(|a| a.parse::<SocketAddr>().is_ok_and(|a| net::is_local(a.ip())));
+                    learn(peer, valid)?;
+                }
                 both::CLIPBOARD => {
                     self.view.lock().unwrap().clipboard = Some(String::from_utf8_lossy(&b).into());
                     (self.wake)();
@@ -269,20 +401,44 @@ impl Client {
                 both::FILE_BEGIN | both::FILE_DATA | both::FILE_END => match inbox.take(kind, &b) {
                     Ok(Some(p)) => {
                         println!("received {}", p.display());
-                        notify(&format!("Received {}", p.display()));
+                        self.note(format!("{} is in your Downloads", p.file_name().unwrap_or_default().to_string_lossy()));
                     }
                     Ok(None) => {}
-                    Err(e) => eprintln!("file: {e:#}"),
+                    Err(e) => {
+                        eprintln!("file: {e:#}");
+                        if kind == both::FILE_END {
+                            self.note(format!("A file from the PC could not be saved: {e}"));
+                        }
+                    }
                 },
                 _ => {}
             }
         }
     }
+
+    /// Copies files into the PC's Downloads folder over the open connection.
+    pub fn drop_files(self: &Arc<Self>, paths: Vec<std::path::PathBuf>) {
+        let c = self.clone();
+        std::thread::spawn(move || {
+            let out = c.out.lock().unwrap().clone();
+            for p in paths {
+                let name = p.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                c.note(format!("Sending {name}"));
+                let r = net::send_file(&p, &mut |k, b| {
+                    ensure!(out.file(k, b), "the connection was interrupted");
+                    Ok(())
+                });
+                if let Err(e) = r {
+                    c.note(format!("{name} was not sent: {e}"));
+                }
+            }
+        });
+    }
 }
 
-fn notify(text: &str) {
+pub fn notify(text: &str) {
     if cfg!(target_os = "linux") {
-        if let Ok(mut c) = std::process::Command::new("notify-send").args(["SideScreen", text]).spawn() {
+        if let Ok(mut c) = std::process::Command::new("notify-send").args(["-a", "remote-desktop", "-i", "remote-desktop", "remote-desktop", text]).spawn() {
             std::thread::spawn(move || c.wait());
         }
     }
@@ -295,7 +451,7 @@ fn speaker() -> mpsc::SyncSender<Vec<u8>> {
     let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(8);
     std::thread::spawn(move || {
         let tools: [(&str, &[&str]); 2] = [
-            ("pacat", &["--playback", "--format=s16le", "--rate=48000", "--channels=2", "--latency-msec=40", "--client-name=SideScreen"]),
+            ("pacat", &["--playback", "--format=s16le", "--rate=48000", "--channels=2", "--latency-msec=40", "--client-name=remote-desktop"]),
             ("pw-cat", &["--playback", "--raw", "--format=s16", "--rate=48000", "--channels=2", "--latency=40ms", "-"]),
         ];
         let Some(mut child) = tools.iter().find_map(|(t, a)| Command::new(t).args(*a).stdin(Stdio::piped()).stderr(Stdio::null()).spawn().ok()) else {
@@ -320,40 +476,88 @@ fn resolve(host: &str) -> Result<SocketAddr> {
     r?.find(SocketAddr::is_ipv4).with_context(|| format!("{host} was not found"))
 }
 
-/// The paired PC and where it is now, if there is one.
-fn locate(host: Option<&str>) -> Result<Option<(net::Peer, SocketAddr)>> {
-    let peers = net::peers();
-    if peers.is_empty() {
-        return Ok(None);
-    }
-    let found = if host.is_none() { net::discover(Duration::from_millis(250)).unwrap_or_default() } else { vec![] };
-    if let Some(h) = host {
-        let a = resolve(h)?;
-        let p = peers.iter().find(|p| p.addr == a.to_string()).unwrap_or(&peers[0]);
-        return Ok(Some((p.clone(), a)));
-    }
-    for p in &peers {
-        if let Some((.., a)) = found.iter().find(|(id, ..)| *id == p.id) {
-            return Ok(Some((p.clone(), *a)));
-        }
-    }
-    // Discovery can be blocked by a firewall: fall back to the last known address.
-    Ok(Some((peers[0].clone(), peers[0].addr.parse()?)))
+fn known(p: &net::Peer) -> Vec<SocketAddr> {
+    p.addr.split(',').filter_map(|a| a.parse().ok()).collect()
 }
 
-/// `sidescreen send`: copies files into the PC's Downloads folder.
-pub fn send_files(paths: &[String]) -> Result<()> {
-    ensure!(!paths.is_empty(), "name at least one file");
-    let (peer, addr) = locate(None)?.context("not paired yet: open SideScreen first")?;
-    let Dialed::Up(mut tx, mut rx, sock) = net::connect(addr, net::FILES, &peer.key)? else { anyhow::bail!("the PC no longer knows this laptop: open SideScreen to pair again") };
-    sock.set_read_timeout(Some(Duration::from_secs(60)))?;
-    for p in paths {
-        net::send_file(p.as_ref(), &mut |k, b| tx.send(k, &b))?;
-        // The host answers each file once it is safely on disk.
-        let (_, answer) = rx.recv()?;
-        ensure!(answer.is_empty(), "{}", String::from_utf8_lossy(&answer));
-        println!("sent {p}");
-        notify(&format!("Sent {p} to {}", peer.name));
+/// Where to try paired PCs: seen on the LAN just now first, then every address they were ever
+/// reachable at, such as their Tailscale one.
+fn candidates(peers: &[net::Peer], typed: Option<&str>) -> Vec<(net::Peer, SocketAddr)> {
+    let Some(first) = peers.first() else { return vec![] };
+    if let Some(t) = typed {
+        let Ok(a) = resolve(t) else { return vec![] };
+        let p = peers.iter().find(|p| known(p).contains(&a)).unwrap_or(first);
+        return vec![(p.clone(), a)];
     }
-    Ok(())
+    let found = net::discover(Duration::from_millis(250)).unwrap_or_default();
+    let mut v: Vec<(net::Peer, SocketAddr)> = Vec::new();
+    for p in peers {
+        if let Some((.., a)) = found.iter().find(|(id, ..)| *id == p.id) {
+            v.push((p.clone(), *a));
+        }
+    }
+    for p in peers {
+        for a in known(p) {
+            if !v.iter().any(|(_, x)| *x == a) {
+                v.push((p.clone(), a));
+            }
+        }
+    }
+    v
+}
+
+/// Puts the PC used last, and the address that worked, first.
+fn remember(peer: &net::Peer, addr: SocketAddr) -> Result<()> {
+    let mut all = vec![addr];
+    all.extend(known(peer).into_iter().filter(|a| *a != addr));
+    net::save_peer(net::Peer { addr: list(all), ..peer.clone() })
+}
+
+fn learn<'a>(peer: &net::Peer, new: impl Iterator<Item = &'a str>) -> Result<()> {
+    let peer = net::peers().into_iter().find(|p| p.id == peer.id).ok_or_else(|| anyhow!("no longer paired"))?;
+    let mut all = known(&peer);
+    for a in new.filter_map(|a| a.parse().ok()) {
+        if !all.contains(&a) {
+            all.push(a);
+        }
+    }
+    let addr = list(all);
+    if addr != peer.addr { net::save_peer(net::Peer { addr, ..peer }) } else { Ok(()) }
+}
+
+fn list(mut all: Vec<SocketAddr>) -> String {
+    all.truncate(6);
+    all.iter().map(|a| a.to_string()).collect::<Vec<_>>().join(",")
+}
+
+/// Whether a paired PC can be reached now, on the LAN or through its other addresses.
+pub fn online(p: &net::Peer, found: &[(net::Id, String, SocketAddr)]) -> bool {
+    found.iter().any(|(id, ..)| *id == p.id) || known(p).par_iter().any(|a| TcpStream::connect_timeout(a, Duration::from_millis(400)).is_ok())
+}
+
+/// `remote-desktop send`: copies files into the PC's Downloads folder, with or without a viewer.
+pub fn send_files(paths: &[String]) -> Result<()> {
+    let r = (|| {
+        ensure!(!paths.is_empty(), "Name at least one file.");
+        ensure!(!net::peers().is_empty(), "Open remote-desktop and pair with your PC first.");
+        let link = candidates(&net::peers(), None).into_iter().find_map(|(p, a)| match net::connect(a, net::FILES, &p.key) {
+            Ok(Dialed::Up(tx, rx, s)) => Some((p, tx, rx, s)),
+            _ => None,
+        });
+        let (peer, mut tx, mut rx, sock) = link.context("Your PC could not be reached.")?;
+        sock.set_read_timeout(Some(Duration::from_secs(60)))?;
+        for p in paths {
+            net::send_file(p.as_ref(), &mut |k, b| tx.send(k, &b))?;
+            // The host answers each file once it is safely on disk.
+            let (_, answer) = rx.recv()?;
+            ensure!(answer.is_empty(), "{}", String::from_utf8_lossy(&answer));
+            println!("sent {p}");
+        }
+        notify(&match paths {
+            [one] => format!("Sent {} to {}", std::path::Path::new(one).file_name().unwrap_or_default().to_string_lossy(), peer.name),
+            _ => format!("Sent {} files to {}", paths.len(), peer.name),
+        });
+        Ok(())
+    })();
+    r.inspect_err(|e: &anyhow::Error| notify(&format!("Nothing was sent. {e}")))
 }

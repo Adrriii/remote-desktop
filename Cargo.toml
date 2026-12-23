@@ -1,9 +1,16 @@
 [package]
-name = "sidescreen"
+name = "remote-desktop"
 version = "0.1.0"
 edition = "2024"
+description = "See and control a Windows PC from Linux, sharp and fast on your own network"
+repository = "https://github.com/Adrriii/remote-desktop"
+
+[features]
+# Stand-in PC, interface previews and icon files for development and tests.
+dev = []
 
 [dependencies]
+fontdue = "0.9.5"
 anyhow = "1.0.105"
 jpeg-encoder = { version = "0.7.1", features = ["simd"] }
 lz4_flex = "0.14.2"
@@ -15,13 +22,15 @@ spake2 = "0.4.0"
 zune-jpeg = "0.5.19"
 
 [target."cfg(windows)".dependencies]
-windows = { version = "0.101.0", features = ["Win32_Foundation", "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D11", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common", "Win32_Graphics_Gdi", "Win32_Media_Audio", "Win32_Security", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Console", "Win32_System_DataExchange", "Win32_System_Memory", "Win32_System_Registry", "Win32_System_Threading", "Win32_System_Variant", "Win32_Storage_FileSystem", "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_Shell_Common", "Win32_UI_WindowsAndMessaging"] }
+windows = { version = "0.101.0", features = ["Win32_Devices_Display", "Win32_Foundation", "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D11", "Win32_Graphics_Dwm", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common", "Win32_Graphics_Gdi", "Win32_Media_Audio", "Win32_Security", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Console", "Win32_System_DataExchange", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_System_Registry", "Win32_System_Threading", "Win32_System_Variant", "Win32_Storage_FileSystem", "Win32_UI_Controls", "Win32_UI_Controls_Dialogs", "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_Shell_Common", "Win32_UI_WindowsAndMessaging"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-font8x8 = "0.3.1"
 rustix = { version = "1.1.7", features = ["event", "fs", "mm", "pipe"] }
 wayland-client = "0.31.15"
 wayland-protocols = { version = "0.32.13", features = ["client", "staging", "unstable"] }
+
+[build-dependencies]
+winresource = "0.1.34"
 
 [profile.release]
 lto = "thin"

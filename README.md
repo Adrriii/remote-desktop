@@ -1,62 +1,58 @@
-# SideScreen
+# remote-desktop
 
-Use a Linux laptop as a sharp, fast screen for a Windows PC on the same network, with mouse,
-keyboard, clipboard, sound and files. Written in Rust.
+See and control a Windows PC from a Linux computer on the same network. Text stays pixel-exact, and
+the picture follows within a few milliseconds.
 
-- **Sharp:** only changed parts of the screen are sent, pixel for pixel. Large photos and video
-  go out as high-quality JPEG while moving and become exact once they settle. The PC sends a
-  checksum of the picture when it is still, and the viewer asks again if it ever differs.
-- **Low delay:** at most two frames are on their way at once. Newer content replaces what is
-  waiting, so a slow moment costs frames, not delay.
-- **Private:** traffic goes directly between the two machines and is encrypted
-  (Noise NNpsk0, AES-GCM). Devices pair once with a 6-digit PIN (SPAKE2). Only private network
-  addresses are accepted.
+**[Open remote.adri-web.dev](https://remote.adri-web.dev)** on both computers and click Install. Your
+PC then shows up on that page on the Linux side; click it to open it. The first time, type the PIN the
+PC shows.
 
-## Set up
+## What it does
 
-1. On the PC, open the web page, download `SideScreen.exe`, run it and choose Yes.
-2. On the laptop, open the web page and paste the install command.
-3. Click your PC on the page and type the PIN it shows. After that it is one click.
+- Shows the PC's main screen, any other one, or all of them together, in tabs with the monitors' names.
+- Mouse, keyboard with the PC's own layout, and system shortcuts such as Alt+Tab in full screen.
+- **Free mouse**: the pointer can leave the screen you see for the PC's other monitors. The PC's own
+  mouse and keyboard keep working at the same time.
+- Clipboard text both ways, files both ways, and the PC's sound.
+- Nothing stays on top of either screen. In full screen, rest the pointer at the top edge for the tabs.
+- Reconnects by itself.
 
-The PC shares a virtual display if it has one (for example from the Parsec Virtual Display Driver
-or Virtual Display Driver). For the sharpest picture, give it the laptop panel's resolution.
-
-## Keys in the viewer
-
-Ctrl+Alt+Shift with:
-
-| Key | Does |
+| Keys | |
 | --- | --- |
-| F1  | Help and live numbers |
-| F2  | Next PC screen |
-| F3  | Sound on or off |
-| F4  | Close |
-| F11 | Full screen |
-| F12 | Keep Alt+Tab and Super on the laptop |
+| Ctrl+Alt | Gets the mouse back when Free mouse is on |
+| Ctrl+Alt+Shift+F1 | Options |
+| Ctrl+Alt+Shift+F2 | Next screen |
+| Ctrl+Alt+Shift+F3 | Sound on or off |
+| Ctrl+Alt+Shift+F4 | Close |
+| Ctrl+Alt+Shift+F11 | Full screen |
+| Ctrl+Alt+Shift+F12 | Send system keys or keep them here |
 
-## Files
+## What it needs
 
-- Laptop to PC: `sidescreen send FILE...`
-- PC to laptop: right-click a file, *Send to*, *Laptop (SideScreen)*, while the viewer is open.
+- PC: Windows 10 or 11, 64-bit.
+- Viewer: 64-bit Linux with a Wayland desktop. Tested on GNOME and Sway.
+- Both on the same network, or both on Tailscale (use "Connect with its address").
 
-Both arrive in Downloads and never replace an existing file.
+The PC has to be signed in: the lock screen and administrator prompts cannot be shown yet, and
+Ctrl+Alt+Del cannot be sent.
 
-## Limits
+## How it is protected
 
-- The PC must be Windows, the laptop x86_64 Linux with Wayland.
-- Text is the only clipboard format.
-- Windows does not let a normal program show or control admin prompts, the lock screen or
-  programs running as administrator.
-- Uses TCP and UDP port 47820 on the PC, and 127.0.0.1:47821 on both for the web page.
+- The two computers talk directly, encrypted with the Noise protocol. No server is involved.
+- Pairing uses a PIN that works once (SPAKE2, so listening in does not help to guess it).
+- Windows lets only the local network and Tailscale addresses reach the program.
+- The web page talks to the program through `127.0.0.1`, which answers that page only.
 
-## How the web page works
+## Building
 
-The page is static and knows nothing about your devices. It asks the program on the machine you
-are using, at `127.0.0.1:47821`, which answers only `https://remote.adri-web.dev`. To host it
-elsewhere, change `SITE` in `src/agent.rs` and the address in `web/install.sh`.
+`python package.py` builds both programs and puts the page and all downloads in `dist/`. It runs on
+Windows with Rust, its `x86_64-unknown-linux-musl` target, and `cargo install cargo-generate-rpm`.
 
-## Build
+To host the page yourself, change `SITE` in `src/agent.rs` and `package.py`, and the address in
+`src/ui.rs`, then serve `dist/` over HTTPS.
 
-`./package.ps1` on Windows builds both programs and puts the finished site in `dist`.
-`sidescreen selftest` streams the live screen to a second process and checks the result.
-`sidescreen bench` measures capture and compression.
+`cargo test --features dev` runs the tests. `remote-desktop selftest` streams the PC's real screen to a
+second process and checks every pixel.
+
+The interface uses the [Inter](https://rsms.me/inter/) typeface, under the SIL Open Font License
+([text](assets/Inter-LICENSE.txt)).

@@ -4,69 +4,106 @@
 mod agent;
 mod client;
 mod codec;
-mod install;
 mod net;
+mod stream;
+mod ui;
+
+#[cfg(feature = "dev")]
+mod dev;
 #[cfg(target_os = "linux")]
 mod viewer;
 
-#[cfg(windows)]
-mod bench;
 #[cfg(windows)]
 mod capture;
 #[cfg(windows)]
 mod host;
 #[cfg(windows)]
+mod install;
+#[cfg(windows)]
 mod selftest;
+#[cfg(windows)]
+mod window;
 
 use anyhow::Result;
 
+fn strings(a: &[&str]) -> Vec<String> {
+    a.iter().map(|s| s.to_string()).collect()
+}
+
 #[cfg(windows)]
 fn run(args: &[&str]) -> Result<()> {
-    let secs = |d| args.get(1).and_then(|s| s.parse().ok()).unwrap_or(d);
     match args.first().copied() {
         // Double-clicked: offers to install when run from Downloads, else starts the host.
         None if install::start()? => Ok(()),
-        Some("install") => install::install(),
-        Some("uninstall") => install::uninstall(),
-        None | Some("host") => {
-            // One host per PC: the port is taken when it already runs.
-            let Ok(l) = std::net::TcpListener::bind(("0.0.0.0", net::host_port())) else { return Ok(()) };
-            host::log("SideScreen host started");
-            std::thread::spawn(install::wait_for_quit);
-            std::thread::spawn(|| net::answer_discovery().inspect_err(|e| host::log(&format!("discovery: {e:#}"))));
-            std::thread::spawn(|| agent::run(|| Ok(())).inspect_err(|e| host::log(&format!("page endpoint: {e:#}"))));
-            host::serve(l, net::Door::new(Box::new(host::Dialog::default())), true)
-        }
+        None | Some("host") => host::run(),
         // From the web page. The link carries nothing that is acted on beyond "start".
-        Some(a) if a.starts_with("sidescreen:") => run(&["host"]),
-        Some("send") => host::queue_files(&args[1..].iter().map(|s| s.to_string()).collect::<Vec<_>>()),
-        Some("bench") => bench::run(secs(10)),
-        Some("selftest") => selftest::run(secs(10)),
-        Some("selftest-viewer") => selftest::viewer(secs(10)),
-        Some(a) => anyhow::bail!("unknown command {a}"),
+        Some(a) if a.starts_with("remote-desktop:") => host::run(),
+        Some("send") => stream::queue_files(&strings(&args[1..])).inspect_err(|e| window::tell(&ui::Panel::Failed(e.to_string()))),
+        Some("uninstall") => install::uninstall(),
+        Some("selftest") => selftest::run(args.get(1).and_then(|s| s.parse().ok()).unwrap_or(10)),
+        Some("selftest-viewer") => selftest::viewer(args.get(1).and_then(|s| s.parse().ok()).unwrap_or(10)),
+        Some(a) => dev_command(a, args),
     }
 }
 
 #[cfg(target_os = "linux")]
 fn run(args: &[&str]) -> Result<()> {
     match args.first().copied() {
-        Some("send") => client::send_files(&args[1..].iter().map(|s| s.to_string()).collect::<Vec<_>>()),
-        // From the web page or the app menu. A link carries nothing that is acted on beyond "start".
-        None => viewer::run(None),
-        Some(a) if a.starts_with("sidescreen:") => viewer::run(None),
-        Some("agent") => agent::run(open_viewer),
-        Some("install") => install::install(),
-        Some("uninstall") => install::uninstall(),
-        Some(a) if a.starts_with(|c: char| c.is_ascii_digit()) => viewer::run(Some(a.into())),
-        Some(a) => anyhow::bail!("unknown command {a}\n\nsidescreen            show the PC's screen\nsidescreen 192.168.x  the same, at a known address\nsidescreen send FILE  copy files to the PC\n\n{}", viewer::HELP),
+        // From the app menu or the web page. A link carries nothing acted on beyond "start".
+        None => viewer::run(None, None),
+        // The page's Start button: only the page's link to this computer, no window. It may run already.
+        Some("remote-desktop:ready") => {
+            let _ = spawn(&["agent"]);
+            Ok(())
+        }
+        Some(a) if a.starts_with("remote-desktop:") => viewer::run(None, None),
+        Some("open") => viewer::run(args.get(1).and_then(|s| net::unhex(s)), None),
+        Some("at") if args.len() == 2 => viewer::run(None, Some(args[1].into())),
+        Some("agent") => agent::run(|id, address| match (id, address) {
+            (_, Some(a)) => spawn(&["at", &a]),
+            (Some(id), _) => spawn(&["open", &net::hex(&id)]),
+            _ => spawn(&[]),
+        }),
+        Some("send") => client::send_files(&strings(&args[1..])),
+        Some(a) if a.starts_with(|c: char| c.is_ascii_digit()) => viewer::run(None, Some(a.into())),
+        Some(a) => dev_command(a, args),
     }
 }
 
+/// Where this program is. After an update Linux says that the running one was deleted.
 #[cfg(target_os = "linux")]
-fn open_viewer() -> Result<()> {
-    let mut c = std::process::Command::new(std::env::current_exe()?).spawn()?;
+fn program() -> Result<std::path::PathBuf> {
+    let p = std::env::current_exe()?;
+    Ok(p.to_str().and_then(|s| s.strip_suffix(" (deleted)")).map(Into::into).unwrap_or(p))
+}
+
+/// Starts this program again, on its own, so it outlives the one that started it.
+#[cfg(target_os = "linux")]
+fn spawn(args: &[&str]) -> Result<()> {
+    use std::process::{Command, Stdio};
+    let mut c = Command::new(program()?);
+    std::os::unix::process::CommandExt::process_group(&mut c, 0);
+    let mut c = c.args(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn()?;
     std::thread::spawn(move || c.wait());
     Ok(())
+}
+
+fn dev_command(name: &str, _args: &[&str]) -> Result<()> {
+    #[cfg(feature = "dev")]
+    match name {
+        "icons" => return dev::icons(_args[1].as_ref()),
+        "previews" => return dev::previews(_args[1].as_ref()),
+        #[cfg(windows)]
+        "trial-mouse" => return host::trial_mouse(),
+        #[cfg(windows)]
+        "trial-install" => return install::trial(),
+        "demo-host" => return dev::demo_host(_args.contains(&"busy")),
+        _ => {}
+    }
+    anyhow::bail!(
+        "remote-desktop {}: \"{name}\" is not a command.\n\n  remote-desktop              open\n  remote-desktop 192.168.1.20 open the PC at this address\n  remote-desktop send FILES   copy files to the other machine",
+        env!("CARGO_PKG_VERSION")
+    )
 }
 
 fn main() {

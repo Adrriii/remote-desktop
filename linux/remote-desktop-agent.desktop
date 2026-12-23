@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=remote-desktop (web page link)
+Comment=Lets the remote-desktop web page list your PCs and open them
+Exec=remote-desktop agent
+Icon=remote-desktop
+Terminal=false
+NoDisplay=true

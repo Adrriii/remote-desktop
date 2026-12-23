@@ -1,0 +1,14 @@
+[Desktop Entry]
+Type=Application
+Name=remote-desktop
+GenericName=Remote Desktop
+GenericName[fr]=Bureau à distance
+Comment=See and control your Windows PC
+Comment[fr]=Voir et contrôler votre PC Windows
+Exec=remote-desktop %u
+Icon=remote-desktop
+Terminal=false
+Categories=Network;RemoteAccess;
+Keywords=remote;screen;pc;windows;
+MimeType=x-scheme-handler/remote-desktop;
+StartupWMClass=remote-desktop

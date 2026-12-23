@@ -1,16 +1,15 @@
-//! The Windows side: streams a screen to one paired viewer and carries out its input.
-use crate::capture::{Capture, Got, screens};
-use crate::client::picture_hash;
-use crate::codec::{encode_exact, encode_jpeg, is_photo};
-use crate::net::{self, Door, Inbox, Outbox, PinDialog, both, to_host, to_viewer};
-use anyhow::{Context, Result, ensure};
-use rayon::prelude::*;
-use std::collections::{HashSet, VecDeque};
-use std::net::{IpAddr, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
+//! What the engine needs from a Windows PC: screens, input, clipboard, sound and the PIN window.
+use crate::capture::{self, Capture};
+use crate::net::{self, Door, PinDialog, both, to_viewer};
+use crate::stream::{self, Input, Machine, Screen, Session, Source};
+use crate::ui::{Action, Panel};
+use crate::{agent, install, window};
+use anyhow::{Result, ensure};
+use std::net::{IpAddr, TcpListener};
+use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use windows::Win32::Foundation::{HANDLE, HGLOBAL, LPARAM, WPARAM};
+use windows::Win32::Foundation::{HANDLE, HGLOBAL, POINT};
 use windows::Win32::Media::Audio::*;
 use windows::Win32::System::Com::{CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx};
 use windows::Win32::System::DataExchange::*;
@@ -21,8 +20,6 @@ use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::HSTRING;
 
-const TITLE: &str = "SideScreen pairing";
-const VIRTUAL: usize = usize::MAX;
 const CF_UNICODETEXT: u32 = 13;
 
 pub fn log(text: &str) {
@@ -38,360 +35,159 @@ pub fn log(text: &str) {
     }
 }
 
-// ---------------------------------------------------------------- PIN dialog
+pub fn dpi_aware() {
+    let _ = unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+}
+
+/// The PC app: one per PC, with a tray icon.
+pub fn run() -> Result<()> {
+    dpi_aware();
+    std::fs::create_dir_all(net::data_dir())?;
+    let l = match TcpListener::bind((net::listen_on(), net::host_port())) {
+        Ok(l) => l,
+        Err(_) if install::running() => return Ok(()),
+        Err(e) => {
+            log(&format!("port {}: {e}", net::host_port()));
+            window::tell(&Panel::Failed(format!("Another program is already using port {}, which remote-desktop needs.", net::host_port())));
+            return Ok(());
+        }
+    };
+    log("started");
+    std::thread::spawn(install::wait_for_quit);
+    std::thread::spawn(|| net::answer_discovery().inspect_err(|e| log(&format!("discovery: {e:#}"))));
+    std::thread::spawn(|| agent::run(|_, _| Ok(())).inspect_err(|e| log(&format!("page link: {e:#}"))));
+    std::thread::spawn(|| stream::serve(l, Door::new(Box::new(Dialog::default())), Arc::new(Pc { control: true })));
+    window::run_tray();
+    if let Some(s) = stream::current() {
+        s.end();
+    }
+    log("stopped");
+    Ok(())
+}
+
+// ---------------------------------------------------------------- PIN window
 
 #[derive(Default)]
-struct DialogState {
-    turn: u64,
-    refused: bool,
+pub struct Dialog {
+    open: Mutex<Option<window::Handle>>,
+    refused: Arc<Mutex<bool>>,
 }
-#[derive(Default)]
-pub struct Dialog(Arc<Mutex<DialogState>>);
 
 impl PinDialog for Dialog {
     fn show(&self, name: &str, from: IpAddr, pin: &str) {
-        let turn = {
-            let mut s = self.0.lock().unwrap();
-            s.turn += 1;
-            s.refused = false;
-            s.turn
-        };
-        let text = format!("\"{name}\" ({from}) wants to show and control this PC.\n\nType this PIN on it:\n\n        {} {}\n\nIf this isn't you, press Cancel.", &pin[..3], &pin[3..]);
-        let state = self.0.clone();
-        std::thread::spawn(move || {
-            let r = unsafe { MessageBoxW(None, &HSTRING::from(text), &HSTRING::from(TITLE), MB_OKCANCEL | MB_ICONINFORMATION | MB_TOPMOST | MB_SETFOREGROUND) };
-            let mut s = state.lock().unwrap();
-            if s.turn == turn && r == IDCANCEL {
-                s.refused = true;
-            }
+        self.hide();
+        *self.refused.lock().unwrap() = false;
+        let refused = self.refused.clone();
+        let (h, _) = window::open(Panel::Pin(name.into(), from.to_string(), pin.into(), 1.0), move |a, _| {
+            *refused.lock().unwrap() |= a == Action::Close;
+            true
         });
+        *self.open.lock().unwrap() = Some(h);
     }
     fn hide(&self) {
-        self.0.lock().unwrap().turn += 1; // the close below is not a refusal
-        unsafe {
-            if let Ok(w) = FindWindowW(None, &HSTRING::from(TITLE)) {
-                let _ = PostMessageW(Some(w), WM_CLOSE, WPARAM(0), LPARAM(0));
-            }
+        if let Some(h) = self.open.lock().unwrap().take() {
+            h.close();
         }
     }
     fn refused(&self) -> bool {
-        self.0.lock().unwrap().refused
+        *self.refused.lock().unwrap()
     }
 }
 
-// ---------------------------------------------------------------- sessions
+// ---------------------------------------------------------------- the PC
 
-struct Acks {
-    waiting: VecDeque<(u32, usize, Instant)>,
-    /// Bytes per second the link has shown it can carry.
-    rate: f64,
-    /// Capture to shown on the laptop, recent worst and average.
-    delay: Vec<f64>,
+pub struct Pc {
+    /// False leaves mouse, keyboard and clipboard alone (used by the self-test).
+    pub control: bool,
 }
 
-struct Session {
-    id: net::Id,
-    stop: AtomicBool,
-    out: Arc<Outbox>,
-    sock: TcpStream,
-    acks: Mutex<Acks>,
-    want: AtomicUsize,
-    refresh: AtomicBool,
-    audio: AtomicBool,
-    /// Position and size of the shown screen on the Windows desktop.
-    area: Mutex<(i32, i32, i32, i32)>,
-}
-
-impl Session {
-    fn end(&self) {
-        self.stop.store(true, Relaxed);
-        self.out.close();
-        let _ = self.sock.shutdown(std::net::Shutdown::Both);
+impl Machine for Pc {
+    fn screens(&self) -> Result<Vec<Screen>> {
+        capture::screens()
     }
-    fn live(&self) -> bool {
-        !self.stop.load(Relaxed)
+    fn layout(&self) -> Vec<[i32; 4]> {
+        capture::layout()
     }
-}
-
-static CURRENT: Mutex<Option<Arc<Session>>> = Mutex::new(None);
-/// Assumed link speed until measured, in bytes per second.
-pub static START_RATE: AtomicUsize = AtomicUsize::new(60_000_000);
-
-/// `control` false leaves mouse, keyboard and clipboard alone (used by the self-test).
-pub fn serve(listener: TcpListener, door: Door, control: bool) -> Result<()> {
-    unsafe {
-        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    fn pick_files(&self) {
+        window::pick_files();
     }
-    let door = Arc::new(door);
-    let busy = Arc::new(AtomicUsize::new(0));
-    for s in listener.incoming() {
-        let Ok(s) = s else { continue };
-        if !s.peer_addr().is_ok_and(|a| net::is_local(a.ip())) || busy.load(Relaxed) >= 16 {
-            continue;
+    fn open(&self, s: &Screen) -> Result<Box<dyn Source>> {
+        unsafe {
+            let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
         }
-        let (door, busy) = (door.clone(), busy.clone());
-        busy.fetch_add(1, Relaxed);
-        std::thread::spawn(move || {
-            let from = s.peer_addr().map(|a| a.to_string()).unwrap_or_default();
-            match door.admit(s) {
-                Ok(Some((net::VIEW, id, tx, rx, s))) => {
-                    log(&format!("viewer connected from {from}"));
-                    let r = view(id, tx, rx, s, control);
-                    log(&format!("viewer {from} left{}", r.err().map(|e| format!(": {e:#}")).unwrap_or_default()));
+        Ok(Box::new(Capture::open(s)?))
+    }
+    fn input(&self, i: Input) {
+        if !self.control {
+            return;
+        }
+        match i {
+            Input::Nudge(dx, dy) => {
+                // The PC's own mouse may have moved the pointer, so each movement starts from where
+                // it is. Within a burst the last target counts, as Windows may still be applying it.
+                static LAST: Mutex<Option<(i32, i32, Instant)>> = Mutex::new(None);
+                let mut last = LAST.lock().unwrap();
+                let from = last.filter(|l| l.2.elapsed() < Duration::from_millis(30)).map(|l| (l.0, l.1)).unwrap_or_else(|| {
+                    let mut p = POINT::default();
+                    let _ = unsafe { GetCursorPos(&mut p) };
+                    (p.x, p.y)
+                });
+                let to = onto_a_screen(from.0 + dx, from.1 + dy, &capture::layout());
+                *last = Some((to.0, to.1, Instant::now()));
+                self.input(Input::Move(to.0, to.1));
+            }
+            Input::Move(x, y) => {
+                let (vx, vy, vw, vh) = unsafe { (GetSystemMetrics(SM_XVIRTUALSCREEN), GetSystemMetrics(SM_YVIRTUALSCREEN), GetSystemMetrics(SM_CXVIRTUALSCREEN), GetSystemMetrics(SM_CYVIRTUALSCREEN)) };
+                mouse(normalize(x, vx, vw), normalize(y, vy, vh), 0, MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK);
+            }
+            Input::Button(b, down) => button(b, down),
+            Input::Wheel(x, y) => {
+                if x != 0 {
+                    mouse(0, 0, x, MOUSEEVENTF_HWHEEL);
                 }
-                Ok(Some((_, _, tx, rx, s))) => {
-                    if let Err(e) = files(tx, rx, s) {
-                        log(&format!("files from {from}: {e:#}"));
-                    }
+                if y != 0 {
+                    mouse(0, 0, y, MOUSEEVENTF_WHEEL);
                 }
-                Ok(None) => {}
-                Err(e) => log(&format!("connection from {from}: {e:#}")),
             }
-            busy.fetch_sub(1, Relaxed);
-        });
+            Input::Key(k, down) => key(k, down),
+        }
     }
-    Ok(())
-}
-
-fn files(mut tx: net::Tx, mut rx: net::Rx, s: TcpStream) -> Result<()> {
-    s.set_read_timeout(Some(Duration::from_secs(30)))?;
-    let mut inbox = Inbox::default();
-    loop {
-        let Ok((kind, b)) = rx.recv() else { return Ok(()) };
-        match inbox.take(kind, &b) {
-            Ok(None) => {}
-            Ok(Some(p)) => {
-                log(&format!("received {}", p.display()));
-                tx.send(both::FILE_END, &[])?;
-            }
-            Err(e) => {
-                tx.send(both::FILE_END, e.to_string().as_bytes())?;
-                return Err(e);
+    fn set_clipboard(&self, text: &str) {
+        if self.control {
+            *LAST_CLIP.lock().unwrap() = Some(text.into());
+            if let Err(e) = set_clipboard(text) {
+                log(&format!("clipboard: {e:#}"));
             }
         }
     }
-}
-
-fn view(id: net::Id, mut tx: net::Tx, mut rx: net::Rx, sock: TcpStream, control: bool) -> Result<()> {
-    sock.set_read_timeout(Some(Duration::from_millis(2500)))?;
-    let s = Arc::new(Session {
-        id,
-        stop: AtomicBool::new(false),
-        out: Arc::default(),
-        sock,
-        acks: Mutex::new(Acks { waiting: VecDeque::new(), rate: START_RATE.load(Relaxed) as f64, delay: vec![] }),
-        want: AtomicUsize::new(VIRTUAL),
-        refresh: AtomicBool::new(false),
-        audio: AtomicBool::new(false),
-        area: Mutex::new((0, 0, 1, 1)),
-    });
-    // The newest viewer wins, so a laptop that lost its link gets straight back in.
-    let old = CURRENT.lock().unwrap().replace(s.clone());
-    if let Some(old) = old.filter(|o| o.live()) {
-        if old.id != id {
-            // Told why, so the two do not keep taking the screen from each other.
-            old.out.urgent(to_viewer::TAKEN, vec![]);
-            std::thread::sleep(Duration::from_millis(100));
-        }
-        old.end();
-    }
-    let spawn = |f: fn(&Session)| {
-        let s = s.clone();
-        std::thread::spawn(move || f(&s))
-    };
-    let mut threads = vec![spawn(video), spawn(audio), spawn(outgoing_files)];
-    if control {
-        threads.push(spawn(clipboard_watch));
-    }
-    {
-        let s = s.clone();
-        threads.push(std::thread::spawn(move || {
-            let _ = s.out.run(&mut tx);
-            s.end();
-        }));
-    }
-    let r = input(&s, &mut rx, control);
-    s.end();
-    for t in threads {
-        let _ = t.join();
-    }
-    if s.stop.load(Relaxed) && r.is_ok() { Ok(()) } else { r }
-}
-
-// ---------------------------------------------------------------- picture
-
-fn video(s: &Session) {
-    unsafe {
-        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
-    }
-    let mut told = String::new();
-    while s.live() {
-        if let Err(e) = stream(s) {
-            let e = format!("{e:#}");
-            if told != e {
-                log(&format!("picture: {e}"));
-                s.out.urgent(to_viewer::STATUS, e.clone().into_bytes());
-                told = e;
-            }
-            std::thread::sleep(Duration::from_millis(300));
-        } else {
-            told.clear();
-            std::thread::sleep(Duration::from_millis(30));
+    fn watch_clipboard(&self, s: &Session) {
+        if self.control {
+            clipboard_watch(s);
         }
     }
-}
-
-/// Streams one screen until it changes, vanishes or another is asked for.
-fn stream(s: &Session) -> Result<()> {
-    let all = screens()?;
-    let want = s.want.load(Relaxed);
-    let index = if want == VIRTUAL { all.iter().position(|x| x.is_virtual).context("The virtual screen is off.\nTurn it on with \"Virtual Screen On\" on your PC,\nor press Ctrl+Alt+Shift+F2 to see its main screen.")? } else { want % all.len().max(1) };
-    let mut cap = Capture::open(index)?;
-    let (w, h) = (cap.cur.w, cap.cur.h);
-    *s.area.lock().unwrap() = (cap.screen.x, cap.screen.y, w as i32, h as i32);
-    let mut hello = Vec::new();
-    hello.extend_from_slice(&(w as u16).to_le_bytes());
-    hello.extend_from_slice(&(h as u16).to_le_bytes());
-    hello.extend_from_slice(&[index as u8, all.len() as u8]);
-    s.acks.lock().unwrap().waiting.clear();
-    s.out.video(to_viewer::HELLO, hello);
-
-    let tiles = cap.cur.tiles();
-    let cols = cap.cur.cols();
-    let mut soft = vec![false; tiles]; // shown as JPEG, exact version still to come
-    let mut sent_at = vec![Instant::now(); tiles];
-    let (mut frame, mut quality) = (0u32, 90u8);
-    let mut pointer = (false, i32::MIN, 0);
-    let (mut unchecked, mut checked_at) = (true, Instant::now());
-    let (mut stats_at, mut frames, mut bytes, mut soft_frames) = (Instant::now(), 0u32, 0usize, 0u32);
-
-    while s.live() && s.want.load(Relaxed) == want {
-        let refining = soft.contains(&true);
-        let pending = cap.changed.contains(&true);
-        match cap.next(if pending || refining { 1 } else { 8 })? {
-            Got::Lost => return Ok(()),
-            Got::Nothing | Got::Update => {}
+    fn sound(&self, s: &Session) {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         }
-        if !cap.ready() {
-            continue;
-        }
-        if s.refresh.swap(false, Relaxed) {
-            cap.changed.fill(true);
-        }
-        if std::mem::take(&mut cap.shape_changed) && cap.pointer.shape.w > 0 {
-            let p = &cap.pointer.shape;
-            let mut b = Vec::with_capacity(8 + p.px.len() * 4);
-            for v in [p.w as i32, p.h as i32, p.hot_x, p.hot_y] {
-                b.extend_from_slice(&(v as u16).to_le_bytes());
-            }
-            b.extend(p.px.iter().flat_map(|p| p.to_le_bytes()));
-            s.out.urgent(to_viewer::SHAPE, b);
-        }
-        let p = (cap.pointer.visible, cap.pointer.x, cap.pointer.y);
-        if p != pointer {
-            pointer = p;
-            s.out.urgent(to_viewer::POINTER, [&[p.0 as u8][..], &p.1.to_le_bytes(), &p.2.to_le_bytes()].concat());
-        }
-
-        let (waiting, rate) = {
-            let a = s.acks.lock().unwrap();
-            (a.waiting.len(), a.rate)
-        };
-        let now = Instant::now();
-        if now - stats_at > Duration::from_secs(1) {
-            let d = std::mem::take(&mut s.acks.lock().unwrap().delay);
-            if !d.is_empty() {
-                let secs = (now - stats_at).as_secs_f64();
-                let (avg, max) = (d.iter().sum::<f64>() / d.len() as f64, d.iter().cloned().fold(0.0, f64::max));
-                let t = format!("{:.0} fps  {:.1} MB/s  shown in {avg:.1} ms (max {max:.0})  link {:.0} MB/s  {soft_frames} motion frames", frames as f64 / secs, bytes as f64 / 1e6 / secs, rate / 1e6);
-                s.out.urgent(to_viewer::STATS, t.into_bytes());
-            }
-            (stats_at, frames, bytes, soft_frames) = (now, 0, 0, 0);
-        }
-        // Never more than two frames on their way: newer content replaces what is still waiting
-        // here, so a slow moment costs frames, not delay.
-        if waiting >= 2 {
-            continue;
-        }
-        let changed: Vec<usize> = (0..tiles).filter(|&i| cap.changed[i]).collect();
-        // What the link carries in about one 60 Hz frame.
-        let budget = (rate * 0.014) as usize;
-        let mut groups: Vec<Vec<u8>>;
-        if !changed.is_empty() {
-            let f = &cap.cur;
-            let kinds: Vec<bool> = changed.par_iter().with_min_len(8).map(|&i| is_photo(f, i)).collect();
-            let pick = |photo: bool| -> Vec<usize> { changed.iter().zip(&kinds).filter(|(_, k)| **k == photo).map(|(i, _)| *i).collect() };
-            let (flat, photos) = (pick(false), pick(true));
-            groups = flat.par_chunks(8).map(|g| encode_exact(f, g)).collect();
-            let exact: Vec<Vec<u8>> = photos.par_chunks(8).map(|g| encode_exact(f, g)).collect();
-            let total: usize = groups.iter().chain(&exact).map(Vec::len).sum();
-            for &i in &changed {
-                soft[i] = false;
-                sent_at[i] = now;
-            }
-            if total <= budget || photos.is_empty() {
-                groups.extend(exact);
-            } else {
-                let mut runs: Vec<(usize, usize)> = Vec::new();
-                for &i in &photos {
-                    soft[i] = true;
-                    match runs.last_mut() {
-                        Some((a, n)) if *a + *n == i && i % cols != 0 => *n += 1,
-                        _ => runs.push((i, 1)),
-                    }
+        while s.live() {
+            if s.audio.load(Relaxed) {
+                if let Err(e) = sound(s) {
+                    log(&format!("sound: {e:#}"));
+                    std::thread::sleep(Duration::from_secs(2));
                 }
-                groups.extend(runs.par_iter().map(|&(a, n)| encode_jpeg(f, a, n, quality)).collect::<Result<Vec<_>>>()?);
-                soft_frames += 1;
-                let size: usize = groups.iter().map(Vec::len).sum();
-                quality = if size > budget * 2 { quality.saturating_sub(5).max(50) } else { (quality + 1).min(90) };
             }
-            cap.changed.fill(false);
-            unchecked = true;
-        } else if refining && waiting == 0 {
-            // Areas that stopped moving get their exact pixels, a frame's worth at a time.
-            let still: Vec<usize> = (0..tiles).filter(|&i| soft[i] && now - sent_at[i] > Duration::from_millis(80)).take((budget / 9000).max(4)).collect();
-            if still.is_empty() {
-                continue;
-            }
-            groups = still.par_chunks(8).map(|g| encode_exact(&cap.cur, g)).collect();
-            for i in still {
-                soft[i] = false;
-            }
-        } else {
-            if unchecked && !refining && waiting == 0 && now - checked_at > Duration::from_secs(1) {
-                (unchecked, checked_at) = (false, now);
-                s.out.video(to_viewer::CHECK, picture_hash(&cap.cur).to_le_bytes().to_vec());
-            }
-            continue;
+            std::thread::sleep(Duration::from_millis(50));
         }
-        let size = groups.iter().map(Vec::len).sum();
-        frame = frame.wrapping_add(1);
-        s.acks.lock().unwrap().waiting.push_back((frame, size, now));
-        for g in groups {
-            s.out.video(to_viewer::TILES, g);
-        }
-        s.out.video(to_viewer::FRAME, frame.to_le_bytes().to_vec());
-        frames += 1;
-        bytes += size;
     }
-    Ok(())
-}
-
-fn acknowledge(s: &Session, id: u32) {
-    let mut a = s.acks.lock().unwrap();
-    // Frames from before a screen change are no longer in the list.
-    let Some(at) = a.waiting.iter().position(|w| w.0 == id) else { return };
-    let now = Instant::now();
-    let (_, size, sent) = a.waiting[at];
-    a.waiting.drain(..=at);
-    let took = (now - sent).as_secs_f64().max(0.0005);
-    a.delay.push(took * 1000.0);
-    // Small frames say little about capacity.
-    if size > 100_000 {
-        let seen = size as f64 / took;
-        a.rate = (a.rate * 0.7 + seen * 0.3).clamp(2e6, 500e6);
-    } else if took < 0.010 {
-        a.rate = (a.rate * 1.01).min(60e6f64.max(a.rate));
+    fn log(&self, text: &str) {
+        log(text);
+    }
+    fn connected(&self, name: Option<&str>) {
+        window::connected(name);
+    }
+    fn received(&self, file: &std::path::Path) {
+        log(&format!("received {}", file.display()));
+        window::news("File received".into(), format!("{} is in your Downloads.", file.file_name().unwrap_or_default().to_string_lossy()));
     }
 }
 
@@ -466,76 +262,55 @@ fn button(b: u8, down: bool) {
     mouse(0, 0, data, flags);
 }
 
+/// Moves the real pointer for a moment: from where it is, after the PC's own mouse has moved it, and
+/// onto each other screen.
+#[cfg(feature = "dev")]
+pub fn trial_mouse() -> Result<()> {
+    dpi_aware();
+    let pc = Pc { control: true };
+    let at = || {
+        let mut p = POINT::default();
+        let _ = unsafe { GetCursorPos(&mut p) };
+        (p.x, p.y)
+    };
+    let before = at();
+    let screens = capture::layout();
+    let mut wrong = 0;
+    let mut check = |what: &str, start: (i32, i32), moves: &[(i32, i32)]| {
+        // Stands for the PC's own mouse.
+        let _ = unsafe { SetCursorPos(start.0, start.1) };
+        std::thread::sleep(Duration::from_millis(40));
+        for &(x, y) in moves {
+            pc.input(Input::Nudge(x, y));
+        }
+        std::thread::sleep(Duration::from_millis(25));
+        let want = moves.iter().fold(start, |a, m| onto_a_screen(a.0 + m.0, a.1 + m.1, &screens));
+        println!("{what}: {start:?} to {:?}, expected {want:?}", at());
+        wrong += (at() != want) as u32;
+    };
+    let center = |s: &[i32; 4]| ((s[0] + s[2]) / 2, (s[1] + s[3]) / 2);
+    let main = screens.iter().find(|s| s[0] == 0 && s[1] == 0).map(center).unwrap_or_default();
+    check("small", main, &[(10, 5)]);
+    check("after the PC's mouse", (main.0 - 300, main.1 + 100), &[(-7, 3), (1, 1), (2, 2), (3, 3)]);
+    for s in &screens {
+        let c = center(s);
+        check("to a screen", main, &[(c.0 - main.0, c.1 - main.1)]);
+    }
+    let _ = unsafe { SetCursorPos(before.0, before.1) };
+    ensure!(wrong == 0, "{wrong} wrong");
+    Ok(())
+}
+
+/// The nearest point that is on one of the screens.
+fn onto_a_screen(x: i32, y: i32, screens: &[[i32; 4]]) -> (i32, i32) {
+    let near = |s: &[i32; 4]| (x.clamp(s[0], s[2] - 1), y.clamp(s[1], s[3] - 1));
+    let far = |p: (i32, i32)| (p.0 - x) as i64 * (p.0 - x) as i64 + (p.1 - y) as i64 * (p.1 - y) as i64;
+    screens.iter().filter(|s| s[2] > s[0] && s[3] > s[1]).map(near).min_by_key(|&p| far(p)).unwrap_or((x, y))
+}
+
 /// Desktop pixel to the 0..65535 range SendInput wants, landing on that exact pixel.
 fn normalize(v: i32, origin: i32, size: i32) -> i32 {
     (((v - origin) as i64 * 65536 + size as i64 - 1) / size.max(1) as i64) as i32
-}
-
-fn input(s: &Session, rx: &mut net::Rx, control: bool) -> Result<()> {
-    let mut held: HashSet<(bool, u16)> = HashSet::new();
-    let r = loop {
-        let (kind, b) = match rx.recv() {
-            Ok(m) => m,
-            Err(e) => break if s.live() { Err(e) } else { Ok(()) },
-        };
-        let n = |i: usize| b.get(i..i + 2).map_or(0, |b| u16::from_le_bytes([b[0], b[1]]));
-        match (kind, b.len()) {
-            (to_host::ACK, 4) => acknowledge(s, u32::from_le_bytes(b[..].try_into()?)),
-            (to_host::REFRESH, _) => s.refresh.store(true, Relaxed),
-            (to_host::SCREEN, _) => {
-                // Cycles through the real screens, then back to "the virtual one".
-                let count = screens().map(|v| v.len()).unwrap_or(1);
-                let now = s.want.load(Relaxed);
-                let next = if now == VIRTUAL { 1 } else { now + 1 };
-                s.want.store(if next >= count && now != VIRTUAL { VIRTUAL } else { next % count }, Relaxed);
-            }
-            (to_host::AUDIO, 1) => s.audio.store(b[0] != 0, Relaxed),
-            _ if !control => {}
-            (to_host::MOVE, 4) => {
-                let (x, y, w, h) = *s.area.lock().unwrap();
-                let (x, y) = (x + (n(0) as i32).min(w - 1), y + (n(2) as i32).min(h - 1));
-                let (vx, vy, vw, vh) = unsafe { (GetSystemMetrics(SM_XVIRTUALSCREEN), GetSystemMetrics(SM_YVIRTUALSCREEN), GetSystemMetrics(SM_CXVIRTUALSCREEN), GetSystemMetrics(SM_CYVIRTUALSCREEN)) };
-                mouse(normalize(x, vx, vw), normalize(y, vy, vh), 0, MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK);
-            }
-            (to_host::BUTTON, 2) => {
-                let down = b[1] != 0;
-                if down { held.insert((true, b[0] as u16)) } else { held.remove(&(true, b[0] as u16)) };
-                button(b[0], down);
-            }
-            (to_host::WHEEL, 4) => {
-                let (x, y) = (n(0) as i16 as i32, n(2) as i16 as i32);
-                if x != 0 {
-                    mouse(0, 0, x, MOUSEEVENTF_HWHEEL);
-                }
-                if y != 0 {
-                    mouse(0, 0, y, MOUSEEVENTF_WHEEL);
-                }
-            }
-            (to_host::KEY, 3) => {
-                let down = b[2] != 0;
-                if down { held.insert((false, n(0))) } else { held.remove(&(false, n(0))) };
-                key(n(0), down);
-            }
-            (to_host::RELEASE, _) => release(&mut held),
-            (both::CLIPBOARD, _) => {
-                let text = String::from_utf8_lossy(&b).into_owned();
-                *LAST_CLIP.lock().unwrap() = Some(text.clone());
-                if let Err(e) = set_clipboard(&text) {
-                    log(&format!("clipboard: {e:#}"));
-                }
-            }
-            _ => {}
-        }
-    };
-    release(&mut held);
-    r
-}
-
-/// Nothing stays pressed on the PC when the laptop leaves or loses the link.
-fn release(held: &mut HashSet<(bool, u16)>) {
-    for (is_button, c) in held.drain() {
-        if is_button { button(c as u8, false) } else { key(c, false) }
-    }
 }
 
 // ---------------------------------------------------------------- clipboard
@@ -617,21 +392,6 @@ fn clipboard_watch(s: &Session) {
 
 // ---------------------------------------------------------------- sound
 
-fn audio(s: &Session) {
-    unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-    }
-    while s.live() {
-        if s.audio.load(Relaxed) {
-            if let Err(e) = sound(s) {
-                log(&format!("sound: {e:#}"));
-                std::thread::sleep(Duration::from_secs(2));
-            }
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
-}
-
 /// Sends what the PC plays until switched off or the output device changes.
 fn sound(s: &Session) -> Result<()> {
     unsafe {
@@ -658,49 +418,6 @@ fn sound(s: &Session) -> Result<()> {
     Ok(())
 }
 
-// ---------------------------------------------------------------- files to the laptop
-
-/// `sidescreen send` on the PC leaves a list here for the running host.
-pub fn queue_files(paths: &[String]) -> Result<()> {
-    ensure!(!paths.is_empty(), "name at least one file");
-    let dir = net::data_dir().join("outbox");
-    std::fs::create_dir_all(&dir)?;
-    let mut list = String::new();
-    for p in paths {
-        let p = std::fs::canonicalize(p).with_context(|| format!("cannot find {p}"))?;
-        ensure!(p.is_file(), "{} is a folder; send files or a zip", p.display());
-        list += &format!("{}\n", p.display());
-    }
-    let tmp = dir.join(format!("{:016x}.tmp", rand::random::<u64>()));
-    std::fs::write(&tmp, list)?;
-    std::fs::rename(&tmp, tmp.with_extension("list"))?;
-    Ok(())
-}
-
-fn outgoing_files(s: &Session) {
-    let dir = net::data_dir().join("outbox");
-    while s.live() {
-        for e in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
-            if e.path().extension().is_none_or(|x| x != "list") {
-                continue;
-            }
-            let list = std::fs::read_to_string(e.path()).unwrap_or_default();
-            let _ = std::fs::remove_file(e.path());
-            for p in list.lines() {
-                let r = net::send_file(p.as_ref(), &mut |k, b| {
-                    ensure!(s.out.file(k, b), "the laptop disconnected");
-                    Ok(())
-                });
-                log(&match r {
-                    Ok(()) => format!("sent {p}"),
-                    Err(e) => format!("could not send {p}: {e:#}"),
-                });
-            }
-        }
-        std::thread::sleep(Duration::from_millis(400));
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -713,6 +430,16 @@ mod tests {
                 assert_eq!((normalize(v, origin, size) as i64 * size as i64 / 65536) as i32 + origin, v);
             }
         }
+    }
+
+    #[test]
+    fn free_pointer_crosses_screens_but_not_gaps() {
+        let s = [[0, 0, 1000, 800], [1000, 100, 1600, 500], [-500, 0, 0, 800]];
+        assert_eq!(onto_a_screen(1005, 300, &s), (1005, 300));
+        assert_eq!(onto_a_screen(-1, 10, &s), (-1, 10));
+        assert_eq!(onto_a_screen(1003, 700, &s), (999, 700));
+        assert_eq!(onto_a_screen(2000, 300, &s), (1599, 300));
+        assert_eq!(onto_a_screen(5, 5, &[]), (5, 5));
     }
 
     #[test]

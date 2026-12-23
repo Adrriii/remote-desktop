@@ -17,9 +17,12 @@ use std::time::{Duration, Instant};
 pub const PORT: u16 = 47820;
 const MAGIC: &[u8; 4] = b"SS01";
 const NOISE: &str = "Noise_NNpsk0_25519_AESGCM_BLAKE2s";
-const ASK: &[u8] = b"SIDESCREEN?1";
-const ANSWER: &[u8] = b"SIDESCREEN!1";
+const ASK: &[u8] = b"REMOTE_DESKTOP?1";
+const ANSWER: &[u8] = b"REMOTE_DESKTOP!1";
 const RECORD: usize = 65535 - 16;
+/// Largest picture, enough for several 4K screens side by side.
+pub const MAX_SIDE: usize = 16384;
+pub const MAX_PIXELS: usize = 100_000_000;
 const MAX_MESSAGE: usize = 64 << 20;
 
 pub type Id = [u8; 16];
@@ -27,7 +30,7 @@ pub type Key = [u8; 32];
 
 /// Message kinds, host to viewer.
 pub mod to_viewer {
-    pub const HELLO: u8 = 1; // width u16, height u16, screen index u8, screen count u8
+    pub const HELLO: u8 = 1; // width u16, height u16, screen index u8, screen names by line
     pub const STATUS: u8 = 2; // text shown instead of the picture
     pub const TILES: u8 = 3; // one codec group
     pub const FRAME: u8 = 4; // frame id u32: everything before it belongs together
@@ -35,8 +38,10 @@ pub mod to_viewer {
     pub const POINTER: u8 = 6; // visible u8, x i32, y i32
     pub const SHAPE: u8 = 7; // w, h, hot x, hot y as u16, then 0xAARRGGBB pixels
     pub const AUDIO: u8 = 8; // 48 kHz stereo s16le
-    pub const STATS: u8 = 9; // text
-    pub const TAKEN: u8 = 10; // another device now shows the screen
+    pub const STATS: u8 = 9; // frames/s, MB/s, average and worst delay in ms, link MB/s, motion frames
+    pub const TAKEN: u8 = 10; // another device, named here, now shows the screen
+    pub const NOTE: u8 = 11; // short message to show
+    pub const ADDRESSES: u8 = 12; // where else this PC can be reached, comma separated
 }
 /// Message kinds, viewer to host.
 pub mod to_host {
@@ -47,8 +52,10 @@ pub mod to_host {
     pub const WHEEL: u8 = 37; // horizontal i16, vertical i16 in 1/120 notches
     pub const KEY: u8 = 38; // evdev code u16, down u8
     pub const RELEASE: u8 = 39; // let go of all keys and buttons
-    pub const SCREEN: u8 = 40; // show the next screen
+    pub const SCREEN: u8 = 40; // index u8, 255 for all of them
     pub const AUDIO: u8 = 41; // on u8
+    pub const NUDGE: u8 = 43; // dx i16, dy i16 in screen pixels, from wherever the pointer is
+    pub const PICK: u8 = 42; // ask on the PC which files to send
 }
 /// Both ways.
 pub mod both {
@@ -66,15 +73,20 @@ pub fn home() -> PathBuf {
     PathBuf::from(std::env::var_os(var).unwrap_or_else(|| ".".into()))
 }
 
+/// Every network, except in the trial installation, which must not make Windows ask about its firewall.
+pub fn listen_on() -> &'static str {
+    if cfg!(feature = "dev") && std::env::var_os("REMOTE_DESKTOP_TRIAL").is_some() { "127.0.0.1" } else { "0.0.0.0" }
+}
+
 pub fn data_dir() -> PathBuf {
-    std::env::var_os("SIDESCREEN_DIR").map(PathBuf::from).unwrap_or_else(|| if cfg!(windows) { home().join(".sidescreen") } else { home().join(".config/sidescreen") })
+    std::env::var_os("REMOTE_DESKTOP_DIR").map(PathBuf::from).unwrap_or_else(|| if cfg!(windows) { home().join(".remote-desktop") } else { home().join(".config/remote-desktop") })
 }
 
 pub fn hex(b: &[u8]) -> String {
     b.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-fn unhex<const N: usize>(s: &str) -> Option<[u8; N]> {
+pub fn unhex<const N: usize>(s: &str) -> Option<[u8; N]> {
     let mut o = [0; N];
     if s.len() != N * 2 || !s.is_ascii() {
         return None;
@@ -120,6 +132,7 @@ pub fn my_name() -> String {
 pub struct Peer {
     pub id: Id,
     pub key: Key,
+    /// Known addresses, best first, comma separated.
     pub addr: String,
     pub name: String,
 }
@@ -138,8 +151,24 @@ pub fn save_peer(peer: Peer) -> Result<()> {
     let mut all = peers();
     all.retain(|p| p.id != peer.id);
     all.insert(0, peer);
-    let text: String = all.iter().map(|p| format!("{} {} {} {}\n", hex(&p.id), hex(&p.key), p.addr, p.name)).collect();
+    let text: String = all.iter().map(line).collect();
     write_private(&data_dir().join("peers"), &text)
+}
+
+/// Gives a paired computer another name on this one.
+pub fn rename_peer(id: &Id, name: &str) -> Result<()> {
+    let mut all = peers();
+    all.iter_mut().filter(|p| p.id == *id).for_each(|p| p.name = clean_name(name.as_bytes()));
+    write_private(&data_dir().join("peers"), &all.iter().map(line).collect::<String>())
+}
+
+pub fn forget_peer(id: &Id) -> Result<()> {
+    let text: String = peers().iter().filter(|p| p.id != *id).map(line).collect();
+    write_private(&data_dir().join("peers"), &text)
+}
+
+fn line(p: &Peer) -> String {
+    format!("{} {} {} {}\n", hex(&p.id), hex(&p.key), p.addr, p.name)
 }
 
 /// Names come from the other machine and end up in dialogs and files.
@@ -299,12 +328,13 @@ pub fn connect(addr: SocketAddr, mode: u8, key: &Key) -> Result<Dialed> {
 }
 
 /// Asks the host to show a PIN. The returned stream waits for `finish_pairing`.
-pub fn ask_pairing(addr: SocketAddr) -> Result<TcpStream> {
+pub fn ask_pairing(addr: SocketAddr) -> Result<(TcpStream, String)> {
     let mut s = dial(addr)?;
     s.write_all(&prologue(PAIR, &my_id()?))?;
     write_block(&mut s, my_name().as_bytes())?;
-    ensure!(read_byte(&mut s)? == 1, "the PC is not accepting new devices right now");
-    Ok(s)
+    ensure!(read_byte(&mut s)? == 1, "It is not accepting new devices right now");
+    let name = clean_name(&read_block(&mut s)?);
+    Ok((s, name))
 }
 
 pub fn finish_pairing(mut s: TcpStream, pin: &str) -> Result<Peer> {
@@ -350,13 +380,13 @@ pub fn discover(wait: Duration) -> Result<Vec<(Id, String, SocketAddr)>> {
 }
 
 pub fn host_port() -> u16 {
-    std::env::var("SIDESCREEN_PORT").ok().and_then(|s| s.parse().ok()).unwrap_or(PORT)
+    std::env::var("REMOTE_DESKTOP_PORT").ok().and_then(|s| s.parse().ok()).unwrap_or(PORT)
 }
 
 // ---------------------------------------------------------------- host side
 
 pub fn answer_discovery() -> Result<()> {
-    let u = UdpSocket::bind(("0.0.0.0", host_port()))?;
+    let u = UdpSocket::bind((listen_on(), host_port()))?;
     let reply = [ANSWER, &my_id()?, my_name().as_bytes()].concat();
     let mut b = [0; 64];
     loop {
@@ -369,9 +399,26 @@ pub fn answer_discovery() -> Result<()> {
     }
 }
 
+/// Addresses this machine can be reached at: its LAN one and, if present, its Tailscale one.
+pub fn my_addresses() -> Vec<String> {
+    let mut v: Vec<String> = Vec::new();
+    // Connecting a UDP socket only picks the route; nothing is sent.
+    for to in ["192.0.2.1:9", "100.100.100.100:9"] {
+        let a = UdpSocket::bind("0.0.0.0:0").and_then(|u| u.connect(to).and_then(|()| u.local_addr()));
+        if let Ok(a) = a.map(|a| a.ip()).map_err(drop).and_then(|a| if is_local(a) { Ok(a) } else { Err(()) }) {
+            let a = SocketAddr::new(a, host_port()).to_string();
+            if !v.contains(&a) {
+                v.push(a);
+            }
+        }
+    }
+    v
+}
+
 pub fn is_local(ip: IpAddr) -> bool {
     match ip {
-        IpAddr::V4(a) => a.is_private() || a.is_loopback() || a.is_link_local(),
+        // 100.64.0.0/10 is what Tailscale and similar private networks use.
+        IpAddr::V4(a) => a.is_private() || a.is_loopback() || a.is_link_local() || (a.octets()[0] == 100 && a.octets()[1] & 0xC0 == 64),
         IpAddr::V6(_) => false,
     }
 }
@@ -403,13 +450,13 @@ impl Door {
     }
 
     /// Handles a new connection up to the point where it is trusted.
-    pub fn admit(&self, mut s: TcpStream) -> Result<Option<(u8, Id, Tx, Rx, TcpStream)>> {
+    pub fn admit(&self, mut s: TcpStream) -> Result<Option<(u8, Peer, Tx, Rx, TcpStream)>> {
         s.set_nodelay(true)?;
         s.set_read_timeout(Some(Duration::from_secs(4)))?;
         s.set_write_timeout(Some(Duration::from_secs(4)))?;
         let mut hello = [0; 21];
         s.read_exact(&mut hello)?;
-        ensure!(hello[..4] == MAGIC[..], "not a SideScreen viewer");
+        ensure!(hello[..4] == MAGIC[..], "not a remote-desktop viewer");
         let (mode, id): (u8, Id) = (hello[4], hello[5..].try_into()?);
         match mode {
             VIEW | FILES => {
@@ -420,7 +467,7 @@ impl Door {
                 s.write_all(&[1])?;
                 let c = noise(&mut s, false, &peer.key, &hello)?;
                 let (tx, rx) = channel(s.try_clone()?, c)?;
-                Ok(Some((mode, id, tx, rx, s)))
+                Ok(Some((mode, peer, tx, rx, s)))
             }
             PAIR => {
                 let r = self.pair(&mut s, id);
@@ -459,6 +506,7 @@ impl Door {
             }
         };
         s.write_all(&[1])?;
+        write_block(s, my_name().as_bytes())?;
         s.set_read_timeout(Some(Duration::from_secs(120)))?;
         let theirs = read_block(s)?;
         s.set_read_timeout(Some(Duration::from_secs(4)))?;
@@ -582,7 +630,7 @@ pub fn send_file(path: &Path, put: &mut dyn FnMut(u8, Vec<u8>) -> Result<()>) ->
 }
 
 pub fn downloads() -> PathBuf {
-    let d = std::env::var_os("SIDESCREEN_DOWNLOADS").map(PathBuf::from).unwrap_or_else(|| home().join("Downloads"));
+    let d = std::env::var_os("REMOTE_DESKTOP_DOWNLOADS").map(PathBuf::from).unwrap_or_else(|| home().join("Downloads"));
     if d.is_dir() { d } else { home() }
 }
 
@@ -671,6 +719,8 @@ mod tests {
     fn only_lan_addresses() {
         assert!(is_local("192.168.1.4".parse().unwrap()));
         assert!(is_local("10.0.0.4".parse().unwrap()));
+        assert!(is_local("100.127.46.62".parse().unwrap()));
+        assert!(!is_local("100.200.1.1".parse().unwrap()));
         assert!(!is_local("8.8.8.8".parse().unwrap()));
     }
 }
