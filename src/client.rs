@@ -394,6 +394,13 @@ impl Client {
                     let valid = new.split(',').filter(|a| a.parse::<SocketAddr>().is_ok_and(|a| net::is_local(a.ip())));
                     learn(peer, valid)?;
                 }
+                both::VERSION => {
+                    out.urgent(both::VERSION, crate::update::VERSION.into());
+                    // The app in the background does the updating.
+                    if crate::update::is_newer(&String::from_utf8_lossy(&b), crate::update::VERSION) {
+                        std::thread::spawn(|| crate::agent::ask("POST /update"));
+                    }
+                }
                 both::CLIPBOARD => {
                     self.view.lock().unwrap().clipboard = Some(String::from_utf8_lossy(&b).into());
                     (self.wake)();

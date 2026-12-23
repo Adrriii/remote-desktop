@@ -608,7 +608,7 @@ impl Dispatch<XdgToplevel, ()> for App {
                 let maximized = has(xdg_toplevel::State::Maximized);
                 if width > 0 && height > 0 {
                     a.window = (width, height);
-                } else if (a.fullscreen != full || a.maximized != maximized) {
+                } else if a.fullscreen != full || a.maximized != maximized {
                     // Left to us: something that fits any screen.
                     a.window = (1280, 800);
                 }

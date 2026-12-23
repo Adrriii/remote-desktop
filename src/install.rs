@@ -16,7 +16,16 @@ const RUN: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 const LINKS: &str = r"Software\Classes\remote-desktop";
 const APPS: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\remote-desktop";
 const NAME: &str = "remote-desktop";
-const QUIT: PCWSTR = w!(r"Local\remote-desktop-quit");
+
+/// The signal that tells the running program to quit. A trial has its own.
+fn quit() -> HSTRING {
+    HSTRING::from(if net::trial() { r"Local\remote-desktop-quit-trial" } else { r"Local\remote-desktop-quit" })
+}
+
+/// Where in the person's registry settings go. A trial writes to a corner of its own.
+fn place_of(key: &str) -> HSTRING {
+    HSTRING::from(if net::trial() { format!(r"Software\remote-desktop-trial\{key}") } else { key.to_owned() })
+}
 
 fn target() -> Result<PathBuf> {
     Ok(PathBuf::from(std::env::var_os("LOCALAPPDATA").context("no LOCALAPPDATA")?).join(r"Programs\remote-desktop\remote-desktop.exe"))
@@ -36,19 +45,19 @@ fn remove_old_shortcut() {
 
 fn set(key: &str, name: &str, value: &str) -> Result<()> {
     let v: Vec<u16> = value.encode_utf16().chain([0]).collect();
-    let r = unsafe { RegSetKeyValueW(HKEY_CURRENT_USER, &HSTRING::from(key), &HSTRING::from(name), REG_SZ.0, Some(v.as_ptr().cast()), v.len() as u32 * 2) };
+    let r = unsafe { RegSetKeyValueW(HKEY_CURRENT_USER, &place_of(key), &HSTRING::from(name), REG_SZ.0, Some(v.as_ptr().cast()), v.len() as u32 * 2) };
     ensure!(r == ERROR_SUCCESS, "Windows settings could not be saved ({}).", r.0);
     Ok(())
 }
 
 /// Whether the app runs in the background for this user.
 pub fn running() -> bool {
-    unsafe { OpenEventW(EVENT_MODIFY_STATE, false, QUIT).map(|e| CloseHandle(e)).is_ok() }
+    unsafe { OpenEventW(EVENT_MODIFY_STATE, false, &quit()).map(|e| CloseHandle(e)).is_ok() }
 }
 
 fn quit_running() {
     unsafe {
-        if let Ok(e) = OpenEventW(EVENT_MODIFY_STATE, false, QUIT) {
+        if let Ok(e) = OpenEventW(EVENT_MODIFY_STATE, false, &quit()) {
             let _ = SetEvent(e);
             let _ = CloseHandle(e);
         }
@@ -63,7 +72,7 @@ fn quit_running() {
 
 pub fn wait_for_quit() {
     unsafe {
-        if let Ok(e) = CreateEventW(None, true, false, QUIT) {
+        if let Ok(e) = CreateEventW(None, true, false, &quit()) {
             WaitForSingleObject(e, INFINITE);
             window::quit();
             // The tray normally ends the program; this is for when it cannot.
@@ -104,32 +113,44 @@ fn open_firewall(exe: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Puts this program at `to`. A running program can be renamed but not overwritten.
-fn place(to: &Path) -> Result<()> {
+/// Puts this program at `to`, and says where the one before went. A running program can be renamed
+/// but not overwritten.
+fn place(to: &Path) -> Result<Option<PathBuf>> {
     let me = std::env::current_exe()?;
     std::fs::create_dir_all(to.parent().context("no folder")?)?;
-    let old = to.with_extension("old");
-    let _ = std::fs::remove_file(&old);
-    if to.exists() {
+    remove_leftovers();
+    let old = to.with_extension(format!("{:08x}.old", rand::random::<u32>()));
+    let had = to.exists();
+    if had {
         std::fs::rename(to, &old)?;
     }
-    std::fs::copy(&me, to).context("The program could not be copied into place.")?;
-    let _ = std::fs::remove_file(&old);
-    Ok(())
+    if let Err(e) = std::fs::copy(&me, to) {
+        if had {
+            let _ = std::fs::remove_file(to);
+            let _ = std::fs::rename(&old, to);
+        }
+        return Err(e).context("The program could not be copied into place.");
+    }
+    Ok(had.then_some(old))
 }
 
-fn install() -> Result<()> {
-    let exe = target()?;
-    quit_running();
-    place(&exe)?;
-    open_firewall(&exe)?;
+/// Programs replaced earlier. One that a window still runs from stays until the next time.
+pub fn remove_leftovers() {
+    let Some(dir) = target().ok().and_then(|t| Some(t.parent()?.to_owned())) else { return };
+    for f in std::fs::read_dir(dir).into_iter().flatten().flatten().filter(|f| f.path().extension().is_some_and(|e| e == "old")) {
+        let _ = std::fs::remove_file(f.path());
+    }
+}
+
+/// What Windows knows about the program.
+fn register(exe: &Path) -> Result<()> {
     let e = exe.display();
     set(RUN, NAME, &format!("\"{e}\" host"))?;
     set(LINKS, "", "URL:remote-desktop")?;
     set(LINKS, "URL Protocol", "")?;
     set(&format!(r"{LINKS}\shell\open\command"), "", &format!("\"{e}\" \"%1\""))?;
-    let size = std::fs::metadata(&exe)?.len() / 1024;
-    for (k, v) in [("DisplayName", NAME.into()), ("DisplayVersion", env!("CARGO_PKG_VERSION").into()), ("Publisher", "adri-web.dev".into()), ("DisplayIcon", e.to_string()), ("UninstallString", format!("\"{e}\" uninstall")), ("Comments", format!("{size} KB"))] {
+    let size = std::fs::metadata(exe)?.len() / 1024;
+    for (k, v) in [("DisplayName", NAME.into()), ("DisplayVersion", crate::update::VERSION.into()), ("Publisher", "adri-web.dev".into()), ("DisplayIcon", e.to_string()), ("UninstallString", format!("\"{e}\" uninstall")), ("Comments", format!("{size} KB"))] {
         set(APPS, k, &v)?;
     }
     unsafe {
@@ -142,8 +163,48 @@ fn install() -> Result<()> {
         }
     }
     remove_old_shortcut();
-    Command::new(&exe).arg("host").spawn().context("The program could not be started.")?;
     Ok(())
+}
+
+fn start_installed(exe: &Path) -> Result<()> {
+    Command::new(exe).arg("host").spawn().map(drop).context("The program could not be started.")
+}
+
+fn install() -> Result<()> {
+    let exe = target()?;
+    quit_running();
+    let old = place(&exe)?;
+    open_firewall(&exe)?;
+    register(&exe)?;
+    start_installed(&exe)?;
+    if let Some(old) = old {
+        let _ = std::fs::remove_file(old);
+    }
+    Ok(())
+}
+
+/// Started by the running version: takes its place without any window or question. When this one
+/// does not start, the old one comes back.
+pub fn apply_update() -> Result<()> {
+    let exe = target()?;
+    ensure!(exe.exists(), "remote-desktop is not installed");
+    quit_running();
+    let old = place(&exe);
+    let up = old.is_ok() && start_installed(&exe).is_ok() && (0..100).any(|_| {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        running() && crate::agent::ask("GET /devices").is_ok_and(|t| t.contains(&format!("\"{}\"", crate::update::VERSION)))
+    });
+    if up {
+        return register(&exe);
+    }
+    net::log(&format!("version {} did not start; back to the one before", crate::update::VERSION));
+    crate::update::note_failure(crate::update::VERSION);
+    if let Ok(Some(old)) = old {
+        quit_running();
+        std::fs::rename(&exe, exe.with_extension("broken.old"))?;
+        std::fs::rename(&old, &exe)?;
+    }
+    start_installed(&exe)
 }
 
 /// Runs `job` behind a progress view, then shows how it went.
@@ -182,10 +243,10 @@ fn remove() -> Result<()> {
         let _ = elevated(w!("netsh.exe"), &format!("advfirewall firewall delete rule name={NAME}"));
     }
     unsafe {
-        let r = RegDeleteKeyValueW(HKEY_CURRENT_USER, &HSTRING::from(RUN), &HSTRING::from(NAME));
+        let r = RegDeleteKeyValueW(HKEY_CURRENT_USER, &place_of(RUN), &HSTRING::from(NAME));
         ensure!(r == ERROR_SUCCESS || r == ERROR_FILE_NOT_FOUND, "Windows settings could not be changed ({}).", r.0);
-        let _ = RegDeleteTreeW(HKEY_CURRENT_USER, &HSTRING::from(LINKS));
-        let _ = RegDeleteTreeW(HKEY_CURRENT_USER, &HSTRING::from(APPS));
+        let _ = RegDeleteTreeW(HKEY_CURRENT_USER, &place_of(LINKS));
+        let _ = RegDeleteTreeW(HKEY_CURRENT_USER, &place_of(APPS));
     }
     remove_old_shortcut();
     for s in shortcuts()? {
@@ -217,13 +278,12 @@ fn delete_program_soon() -> Result<()> {
 #[cfg(feature = "dev")]
 pub fn trial() -> Result<()> {
     use std::io::{Read, Write};
+    ensure!(net::trial(), "needs REMOTE_DESKTOP_TRIAL and folders of its own");
     ensure!(!target()?.exists() && !running(), "remote-desktop is installed here, so this would disturb it");
     ensure!(!net::data_dir().exists(), "there are settings here, which removing would delete");
-    // Set before any other thread exists; the started program inherits it.
-    unsafe { std::env::set_var("REMOTE_DESKTOP_TRIAL", "1") };
     let ask = || -> Result<String> {
-        let mut s = std::net::TcpStream::connect(("127.0.0.1", crate::agent::PORT))?;
-        write!(s, "GET /devices HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nOrigin: {}\r\n\r\n", crate::agent::PORT, crate::agent::SITE)?;
+        let mut s = std::net::TcpStream::connect(("127.0.0.1", crate::agent::port()))?;
+        write!(s, "GET /devices HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nOrigin: {}\r\n\r\n", crate::agent::port(), crate::agent::SITE)?;
         let mut t = String::new();
         s.read_to_string(&mut t)?;
         Ok(t.lines().last().unwrap_or("").into())

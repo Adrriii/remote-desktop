@@ -69,10 +69,20 @@ function draw() {
   main.querySelector('[autofocus]')?.focus();
 }
 
+let asked = 0; // when the app was told to update
 function update() {
-  return h('div', { class: 'note' },
-    h('p', {}, 'A new version is ready.', h('small', {}, `You have ${data.version}, the new one is ${LATEST}. Your devices stay paired.`)),
-    install('Update'));
+  const known = `You have ${data.version}, the new one is ${LATEST}.`;
+  const text = (title, small) => h('p', {}, title, h('small', {}, small));
+  // From 0.2 on the app does it alone. The button is for when that does not get anywhere.
+  if (data.sharing) {
+    if (!asked) {
+      asked = Date.now();
+      call('/update', { method: 'POST' }).catch(() => {});
+    }
+    if (data.update === 'waiting') return h('div', { class: 'note' }, text(`Version ${LATEST} is ready.`, 'It is installed as soon as nobody is connected to this device.'));
+    if (Date.now() - asked < 180000) return h('div', { class: 'note' }, h('p', { class: 'waiting' }, `Updating to version ${LATEST}`));
+  }
+  return h('div', { class: 'note' }, text('A new version is ready.', `${known} Your devices stay paired.`), install('Update'));
 }
 
 function device({ id, name, icon: shape, state, on, open, tools = true, guest = false, action }) {

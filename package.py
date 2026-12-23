@@ -1,8 +1,11 @@
 #!/usr/bin/env python3
 """Builds both programs and collects the web page and its downloads in dist/.
 
-Needs the Rust targets x86_64-pc-windows-msvc and x86_64-unknown-linux-musl (on Windows), and
-`cargo install cargo-generate-rpm` for the Fedora package.
+Runs on Windows. Needs the Rust target x86_64-unknown-linux-gnu, Zig, and
+`cargo install cargo-zigbuild cargo-generate-rpm`. The tools may also be in target/tools.
+
+Installed programs only take updates signed with the key whose public half is in src/update.rs. Its
+other half is read from the file REMOTE_DESKTOP_KEY names, or ~/.remote-desktop-signing/key.
 """
 import gzip, hashlib, io, json, os, shutil, subprocess, sys, tarfile, tomllib
 from concurrent.futures import ThreadPoolExecutor
@@ -10,13 +13,20 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
 NAME = "remote-desktop"
-WINDOWS, LINUX = "x86_64-pc-windows-msvc", "x86_64-unknown-linux-musl"
+WINDOWS, LINUX = "x86_64-pc-windows-msvc", "x86_64-unknown-linux-gnu"
 MAINTAINER = "Adrriii <Adrriii@users.noreply.github.com>"
 SITE = "https://remote.adri-web.dev"
 TIME = int(subprocess.run(["git", "log", "-1", "--format=%ct"], cwd=ROOT, capture_output=True, text=True).stdout or 0)
 CARGO = tomllib.loads((ROOT / "Cargo.toml").read_text("utf-8"))
 VERSION = CARGO["package"]["version"]
 SUMMARY = CARGO["package"]["description"]
+KEY = Path(os.environ.get("REMOTE_DESKTOP_KEY", Path.home() / ".remote-desktop-signing" / "key"))
+os.environ["PATH"] = os.pathsep.join([str(ROOT / "target/tools/bin"), os.environ["PATH"]])
+ZIG = ROOT / "target/tools/zig/Lib/site-packages/ziglang/zig.exe"
+if ZIG.exists():
+    os.environ.setdefault("CARGO_ZIGBUILD_ZIG_PATH", str(ZIG))
+# Runs on every distribution from 2018 on.
+OLDEST_GLIBC = "2.28"
 
 
 def build(target):
@@ -26,7 +36,8 @@ def build(target):
     maps = {home / ".cargo": "cargo", home / ".rustup": "rustup", ROOT: "src"}
     flags = "\x1f".join(f"--remap-path-prefix={a}={b}" for a, b in maps.items())
     env = os.environ | {"CARGO_ENCODED_RUSTFLAGS": flags, "CARGO_TERM_COLOR": "never"}
-    r = subprocess.run(["cargo", "build", "-q", "--release", "--target", target, "--target-dir", str(out)], cwd=ROOT, env=env)
+    how = ["build", "-q", "--release", "--target", target] if target == WINDOWS else ["zigbuild", "-q", "--release", "--target", f"{target}.{OLDEST_GLIBC}"]
+    r = subprocess.run(["cargo", *how, "--target-dir", str(out)], cwd=ROOT, env=env)
     if r.returncode:
         sys.exit(f"{target}: build failed")
     return out / target / "release" / (NAME + (".exe" if target == WINDOWS else ""))
@@ -87,15 +98,16 @@ def deb(files, to):
     control = f"""Package: {NAME}
 Version: {VERSION}
 Architecture: amd64
+Depends: libc6 (>= 2.28)
 Maintainer: {MAINTAINER}
 Installed-Size: {sum(len(f[1]) for f in files) // 1024 + 1}
-Recommends: zenity | kdialog, pulseaudio-utils | pipewire-bin, libnotify-bin, desktop-file-utils, hicolor-icon-theme
+Recommends: curl | wget, zenity | kdialog, pulseaudio-utils | pipewire-bin, libnotify-bin, desktop-file-utils, hicolor-icon-theme
 Section: net
 Priority: optional
 Homepage: {SITE}
 Description: {SUMMARY}
- See and control a Windows PC on the same network from this computer: every
- screen, sharp text, sound, clipboard and files.
+ See and control your other Windows and Linux computers from this one, and
+ this one from them: every screen, sharp text, sound, clipboard and files.
 """
     sums = "".join(f"{hashlib.md5(d).hexdigest()}  {n}\n" for n, d, _ in files)
     # Settings under /etc are the owner's to change, so upgrades must not overwrite them.
@@ -119,6 +131,8 @@ size = {sum(len(f[1]) for f in files)}
 arch = x86_64
 license = custom
 backup = etc/xdg/autostart/{NAME}-agent.desktop
+depend = glibc
+optdepend = curl: automatic updates
 optdepend = zenity: choosing files to send
 optdepend = libpulse: sound
 optdepend = libnotify: messages about received files
@@ -127,7 +141,7 @@ optdepend = libnotify: messages about received files
 
 
 def rpm(files, to):
-    tool = shutil.which("cargo-generate-rpm") or shutil.which("cargo-generate-rpm", path=str(ROOT / "target/tools/bin"))
+    tool = shutil.which("cargo-generate-rpm")
     if not tool:
         sys.exit("cargo-generate-rpm is missing: cargo install cargo-generate-rpm")
     # It reads a manifest, so it gets one of its own next to a copy of the files.
@@ -140,7 +154,7 @@ def rpm(files, to):
         (stage / name).write_bytes(data)
         extra = ", config = \"noreplace\"" if name.startswith("etc/") else ", doc = true" if "/doc/" in name else ""
         lines.append(f"  {{ source = {q(name)}, dest = {q('/' + name)}, mode = \"{0o100000 | mode:o}\"{extra} }},")
-    lines += ["]", "[package.metadata.generate-rpm.recommends]", 'zenity = "*"', 'pulseaudio-utils = "*"', 'libnotify = "*"']
+    lines += ["]", "[package.metadata.generate-rpm.recommends]", 'curl = "*"', 'zenity = "*"', 'pulseaudio-utils = "*"', 'libnotify = "*"']
     (stage / "Cargo.toml").write_text("\n".join(lines) + "\n", "utf-8")
     subprocess.run([tool, "--auto-req", "disabled", "--arch", "x86_64", "--source-date", str(TIME), "-o", str(to)], cwd=stage, check=True)
 
@@ -164,10 +178,14 @@ def main():
     assert script.count(mark) == 1
     (dist / "app.js").write_text(script.replace(mark, f"const LATEST = '{VERSION}';"), "utf-8", newline="\n")
     shutil.copy(windows, get / f"{NAME}.exe")
+    shutil.copy(linux, get / f"{NAME}-linux")  # what installed Linux programs update to
     files = linux_files(linux, licences)
     deb(files, get / f"{NAME}.deb")
     arch(files, get / f"{NAME}.pkg.tar.gz")
     rpm(files, get / f"{NAME}.rpm")
+    r = subprocess.run(["cargo", "run", "-q", "--features", "dev", "--", "sign-update", str(KEY), str(dist)], cwd=ROOT)
+    if r.returncode:
+        sys.exit("the update could not be signed")
     private = [str(Path.home()), str(Path.home()).replace("\\", "/"), "Users\\" + Path.home().name, "Users/" + Path.home().name]
     for f in (windows, linux, *(p for p in dist.rglob("*") if p.is_file())):
         data = f.read_bytes()

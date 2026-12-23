@@ -771,7 +771,7 @@ pub fn panel(p: &mut Paint, s: &Panel, t: f32, hover: Option<Action>) -> Hits {
         Panel::Pin(name, from, pin, left) => {
             let name = p.clip(Face::Bold, 20.0, name, w - 60.0);
             p.centered(Face::Bold, 20.0, cx, 50.0, TEXT, &name);
-            p.centered(Face::Regular, 14.0, cx, 74.0, SOFT, &format!("wants to see and control this computer, from {from}"));
+            p.centered(Face::Regular, 14.0, cx, 74.0, SOFT, &format!("wants to control this computer, from {from}"));
             let (bw, gap) = (48.0, 8.0);
             let mut x = cx - (6.0 * bw + 5.0 * gap + 14.0) / 2.0;
             for (i, c) in pin.chars().enumerate() {

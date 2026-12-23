@@ -44,6 +44,7 @@ pub fn run() -> Result<()> {
     };
     log("started");
     std::thread::spawn(install::wait_for_quit);
+    crate::update::keep_current();
     std::thread::spawn(|| net::answer_discovery().inspect_err(|e| log(&format!("discovery: {e:#}"))));
     std::thread::spawn(|| agent::run(crate::open_viewer).inspect_err(|e| log(&format!("page link: {e:#}"))));
     std::thread::spawn(|| stream::serve(l, Door::new(Box::new(Dialog::default())), Arc::new(Pc { control: true })));

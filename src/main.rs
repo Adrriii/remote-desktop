@@ -7,6 +7,7 @@ mod codec;
 mod net;
 mod stream;
 mod ui;
+mod update;
 mod viewer;
 
 #[cfg(feature = "dev")]
@@ -68,7 +69,13 @@ fn run(args: &[&str]) -> Result<()> {
         Some("agent") => linux::run(),
         Some("open") => viewer::run(args.get(1).and_then(|s| net::unhex(s)), None),
         Some("at") if args.len() == 2 => viewer::run(None, Some(args[1].into())),
+        Some("version") => {
+            println!("{}", update::VERSION);
+            Ok(())
+        }
         Some("send") => send(&strings(&args[1..])),
+        #[cfg(windows)]
+        Some("apply-update") => install::apply_update(),
         #[cfg(windows)]
         Some("uninstall") => install::uninstall(),
         #[cfg(windows)]
@@ -82,7 +89,7 @@ fn run(args: &[&str]) -> Result<()> {
 
 /// The part that answers the page and other devices. Nothing happens when it runs already.
 fn start_background() -> Result<()> {
-    if std::net::TcpStream::connect_timeout(&([127, 0, 0, 1], agent::PORT).into(), std::time::Duration::from_millis(300)).is_err() {
+    if std::net::TcpStream::connect_timeout(&([127, 0, 0, 1], agent::port()).into(), std::time::Duration::from_millis(300)).is_err() {
         spawn(&[if cfg!(windows) { "host" } else { "agent" }])?;
     }
     Ok(())
@@ -138,6 +145,8 @@ fn dev_command(name: &str, _args: &[&str]) -> Result<()> {
     #[cfg(feature = "dev")]
     match name {
         "icons" => return dev::icons(_args[1].as_ref()),
+        "new-key" => return update::make_key(_args[1]),
+        "sign-update" => return update::sign(_args[1], _args[2], _args.get(3).unwrap_or(&update::VERSION)),
         "previews" => return dev::previews(_args[1].as_ref()),
         #[cfg(windows)]
         "trial-mouse" => return host::trial_mouse(),
@@ -151,7 +160,7 @@ fn dev_command(name: &str, _args: &[&str]) -> Result<()> {
     }
     anyhow::bail!(
         "remote-desktop {}: \"{name}\" is not a command.\n\n  remote-desktop              show the page with your devices\n  remote-desktop 192.168.1.20 open the computer at this address\n  remote-desktop send FILES   copy files to the other computer",
-        env!("CARGO_PKG_VERSION")
+        update::VERSION
     )
 }
 
@@ -161,6 +170,12 @@ fn main() {
         let _ = windows::Win32::System::Console::AttachConsole(u32::MAX);
     }
     let args: Vec<String> = std::env::args().skip(1).collect();
+    #[cfg(target_os = "linux")]
+    update::run_newest(&args);
+    #[cfg(feature = "dev")]
+    if std::env::var("REMOTE_DESKTOP_BROKEN").is_ok_and(|v| v == update::VERSION) && args.first().is_some_and(|a| a == "host" || a == "agent") {
+        std::process::exit(1);
+    }
     if let Err(e) = run(&args.iter().map(String::as_str).collect::<Vec<_>>()) {
         eprintln!("{e:#}");
         std::process::exit(1);

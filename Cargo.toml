@@ -6,10 +6,11 @@ description = "Open and control your other computers, sharp and fast on your own
 repository = "https://github.com/Adrriii/remote-desktop"
 
 [features]
-# Stand-in PC, interface previews and icon files for development and tests.
+# Stand-in computer, interface previews and icon files for development and tests.
 dev = []
 
 [dependencies]
+ed25519-dalek = "3.0.0"
 fontdue = "0.9.5"
 anyhow = "1.0.105"
 jpeg-encoder = { version = "0.7.1", features = ["simd"] }

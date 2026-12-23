@@ -263,6 +263,9 @@ fn copy_to(to: &mut [u16], s: &str) {
 }
 
 unsafe fn update_tray(hwnd: HWND, add: bool) {
+    if net::trial() {
+        return;
+    }
     unsafe {
         let mut n = NOTIFYICONDATAW { cbSize: size_of::<NOTIFYICONDATAW>() as u32, hWnd: hwnd, uID: 1, uFlags: NIF_ICON | NIF_MESSAGE | NIF_TIP, uCallbackMessage: MSG_TRAY, hIcon: app_icon(GetSystemMetrics(SM_CXSMICON)), ..Default::default() };
         let (tip, news) = {

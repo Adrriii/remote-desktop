@@ -30,6 +30,7 @@ pub fn run() -> Result<()> {
             Err(e) => log(&format!("port {}: {e}", net::host_port())),
         }
     });
+    crate::update::keep_current();
     agent::run(crate::open_viewer)
 }
 

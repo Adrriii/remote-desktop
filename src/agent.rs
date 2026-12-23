@@ -7,6 +7,10 @@ use std::net::{TcpListener, TcpStream};
 use std::time::Duration;
 
 pub const PORT: u16 = 47821;
+
+pub fn port() -> u16 {
+    std::env::var("REMOTE_DESKTOP_PAGE_PORT").ok().filter(|_| net::trial()).and_then(|p| p.parse().ok()).unwrap_or(PORT)
+}
 pub const SITE: &str = "https://remote.adri-web.dev";
 
 fn json(s: &str) -> String {
@@ -39,10 +43,11 @@ fn devices() -> String {
     let guests: Vec<String> = guests.iter().map(|p| format!("{{\"id\":\"{}\",\"name\":{}}}", net::hex(&p.id), json(&p.name))).collect();
     let viewer = crate::stream::current().map_or("null".into(), |s| format!("\"{}\"", net::hex(&s.id)));
     format!(
-        "{{\"version\":\"{}\",\"name\":{},\"sharing\":\"{}\",\"viewer\":{viewer},\"paired\":[{}],\"devices\":[{}]}}",
-        env!("CARGO_PKG_VERSION"),
+        "{{\"version\":\"{}\",\"name\":{},\"sharing\":\"{}\",\"update\":\"{}\",\"viewer\":{viewer},\"paired\":[{}],\"devices\":[{}]}}",
+        crate::update::VERSION,
         json(&net::my_name()),
         sharing(),
+        crate::update::state(),
         guests.join(","),
         rows.join(",")
     )
@@ -50,9 +55,9 @@ fn devices() -> String {
 
 /// Asks the app that runs in the background on this computer, as the page would.
 pub fn ask(line: &str) -> Result<String> {
-    let mut s = TcpStream::connect_timeout(&([127, 0, 0, 1], PORT).into(), Duration::from_millis(500))?;
+    let mut s = TcpStream::connect_timeout(&([127, 0, 0, 1], port()).into(), Duration::from_millis(500))?;
     s.set_read_timeout(Some(Duration::from_secs(5)))?;
-    write!(s, "{line} HTTP/1.1\r\nHost: 127.0.0.1:{PORT}\r\nOrigin: {SITE}\r\n\r\n")?;
+    write!(s, "{line} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nOrigin: {SITE}\r\n\r\n", port())?;
     let mut t = String::new();
     s.read_to_string(&mut t)?;
     Ok(t.split_once("\r\n\r\n").map(|(_, b)| b.to_owned()).unwrap_or_default())
@@ -81,7 +86,7 @@ fn answer(request: &str, open: &dyn Fn(Option<net::Id>, Option<String>) -> Resul
     let first = lines.next().unwrap_or("");
     let header = |name: &str| request.lines().skip(1).filter_map(|l| l.split_once(':')).find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.trim());
     // The Host check stops a hostile domain that resolves to 127.0.0.1.
-    let host_ok = header("host") == Some(&format!("127.0.0.1:{PORT}"));
+    let host_ok = header("host") == Some(&format!("127.0.0.1:{}", port()));
     if header("origin") != Some(SITE) || !host_ok {
         return ("403 Forbidden", String::new());
     }
@@ -108,6 +113,10 @@ fn answer(request: &str, open: &dyn Fn(Option<net::Id>, Option<String>) -> Resul
                 s.end();
             }
             done(net::forget_peer(&id.unwrap_or_default(), guest))
+        }
+        ("POST", "/update") => {
+            crate::update::soon();
+            done(Ok(()))
         }
         ("POST", "/disconnect") => {
             if let Some(s) = crate::stream::current() {
@@ -147,7 +156,7 @@ fn handle(mut s: TcpStream, open: &dyn Fn(Option<net::Id>, Option<String>) -> Re
 }
 
 pub fn run(open: impl Fn(Option<net::Id>, Option<String>) -> Result<()> + Send + Sync + 'static) -> Result<()> {
-    let l = TcpListener::bind(("127.0.0.1", PORT))?;
+    let l = TcpListener::bind(("127.0.0.1", port()))?;
     let open = std::sync::Arc::new(open);
     for s in l.incoming().flatten() {
         // Updated since it started: the new program takes over, and the page asks again.

@@ -64,6 +64,7 @@ pub mod both {
     pub const FILE_BEGIN: u8 = 66; // size u64, name
     pub const FILE_DATA: u8 = 67;
     pub const FILE_END: u8 = 68;
+    pub const VERSION: u8 = 69; // of the program, so that the older one updates; answered by the viewer
 }
 
 // ---------------------------------------------------------------- saved identity and pairings

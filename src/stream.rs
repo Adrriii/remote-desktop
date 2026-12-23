@@ -235,6 +235,7 @@ fn view(peer: &net::Peer, mut tx: net::Tx, mut rx: net::Rx, sock: TcpStream, m: 
         old.end();
     }
     m.connected(Some(&s.name));
+    s.out.urgent(both::VERSION, crate::update::VERSION.into());
     s.out.urgent(to_viewer::ADDRESSES, net::my_addresses().join(",").into_bytes());
     let spawn = |f: fn(&Session, &dyn Machine)| {
         let (s, m) = (s.clone(), m.clone());
@@ -581,6 +582,7 @@ fn input(s: &Session, rx: &mut net::Rx, m: &dyn Machine) -> Result<()> {
             }
             (to_host::RELEASE, _) => release(&mut held, m),
             (to_host::PICK, _) => m.pick_files(),
+            (both::VERSION, _) => crate::update::heard_of(&String::from_utf8_lossy(&b)),
             (both::CLIPBOARD, _) => m.set_clipboard(&String::from_utf8_lossy(&b)),
             (both::FILE_BEGIN | both::FILE_DATA | both::FILE_END, _) => match inbox.take(kind, &b) {
                 Ok(Some(p)) => {
