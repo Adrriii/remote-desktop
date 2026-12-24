@@ -1,15 +1,16 @@
-//! Installing on Windows: for the current user only, except one firewall rule that Windows asks about.
+//! Installing on Windows. The program and its service belong to the computer, which Windows asks about
+//! once; the links, shortcuts and settings belong to the person.
 use crate::ui::{Action, Panel};
-use crate::{host, net, window};
+use crate::{host, net, pipe, service, window};
 use anyhow::{Context, Result, ensure};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use windows::Win32::Foundation::{CloseHandle, ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, IPersistFile};
 use windows::Win32::System::Registry::{HKEY_CURRENT_USER, REG_SZ, RegDeleteKeyValueW, RegDeleteTreeW, RegSetKeyValueW};
-use windows::Win32::System::Threading::{CreateEventW, EVENT_MODIFY_STATE, GetExitCodeProcess, INFINITE, OpenEventW, SetEvent, WaitForSingleObject};
+use windows::Win32::System::Threading::{CreateEventW, EVENT_MODIFY_STATE, GetExitCodeProcess, INFINITE, OpenEventW, ResetEvent, SetEvent, WaitForSingleObject};
 use windows::Win32::UI::Shell::{IShellLinkW, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW, ShellLink};
-use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
+use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId, SW_HIDE};
 use windows::core::{HSTRING, Interface, PCWSTR, w};
 
 const RUN: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
@@ -27,7 +28,13 @@ fn place_of(key: &str) -> HSTRING {
     HSTRING::from(if net::trial() { format!(r"Software\remote-desktop-trial\{key}") } else { key.to_owned() })
 }
 
+/// Where the program is once installed: with the service it belongs to Windows, before 0.5 and until
+/// that is turned on it is among the person's own files.
 fn target() -> Result<PathBuf> {
+    if service::installed() { service::program() } else { own_place() }
+}
+
+fn own_place() -> Result<PathBuf> {
     Ok(PathBuf::from(std::env::var_os("LOCALAPPDATA").context("no LOCALAPPDATA")?).join(r"Programs\remote-desktop\remote-desktop.exe"))
 }
 
@@ -73,6 +80,8 @@ fn quit_running() {
 pub fn wait_for_quit() {
     unsafe {
         if let Ok(e) = CreateEventW(None, true, false, &quit()) {
+            // One from before was not meant for this program.
+            let _ = ResetEvent(e);
             WaitForSingleObject(e, INFINITE);
             window::quit();
             // The tray normally ends the program; this is for when it cannot.
@@ -83,10 +92,16 @@ pub fn wait_for_quit() {
 }
 
 /// Runs a Windows tool with administrator rights, after Windows has asked the person.
-fn elevated(tool: PCWSTR, args: &str) -> Result<u32> {
-    let args = HSTRING::from(args);
-    let mut i = SHELLEXECUTEINFOW { cbSize: size_of::<SHELLEXECUTEINFOW>() as u32, fMask: SEE_MASK_NOCLOSEPROCESS, lpVerb: w!("runas"), lpFile: tool, lpParameters: PCWSTR(args.as_ptr()), nShow: SW_HIDE.0, ..Default::default() };
+fn elevated(tool: &Path, args: &str) -> Result<u32> {
+    let (tool, args) = (HSTRING::from(tool.as_os_str()), HSTRING::from(args));
+    let mut i = SHELLEXECUTEINFOW { cbSize: size_of::<SHELLEXECUTEINFOW>() as u32, fMask: SEE_MASK_NOCLOSEPROCESS, lpVerb: w!("runas"), lpFile: PCWSTR(tool.as_ptr()), lpParameters: PCWSTR(args.as_ptr()), nShow: SW_HIDE.0, ..Default::default() };
     unsafe {
+        // Whose question it is, so that it comes in front of our window.
+        let (front, mut whose) = (GetForegroundWindow(), 0);
+        GetWindowThreadProcessId(front, Some(&mut whose));
+        if whose == std::process::id() {
+            i.hwnd = front;
+        }
         ShellExecuteExW(&mut i)?;
         WaitForSingleObject(i.hProcess, INFINITE);
         let mut code = 1;
@@ -100,17 +115,6 @@ fn has_rule() -> bool {
     let mut c = Command::new("netsh");
     std::os::windows::process::CommandExt::creation_flags(&mut c, 0x0800_0000); // no console window
     c.args(["advfirewall", "firewall", "show", "rule", &format!("name={NAME}")]).output().is_ok_and(|o| o.status.success())
-}
-
-/// Lets devices on the same network, or on Tailscale, reach this program and nothing else.
-fn open_firewall(exe: &Path) -> Result<()> {
-    if has_rule() || net::listen_on() == "127.0.0.1" {
-        return Ok(());
-    }
-    let rule = format!("advfirewall firewall add rule name={NAME} dir=in action=allow program=\"{}\" profile=any remoteip=localsubnet,100.64.0.0/10", exe.display());
-    let code = elevated(w!("netsh.exe"), &rule).map_err(|_| anyhow::anyhow!("Windows needs your permission so your other devices can reach this computer. Run the installer again and choose Yes."))?;
-    ensure!(code == 0, "Windows did not accept the firewall rule (code {code}).");
-    Ok(())
 }
 
 /// Puts this program at `to`, and says where the one before went. A running program can be renamed
@@ -136,7 +140,7 @@ fn place(to: &Path) -> Result<Option<PathBuf>> {
 
 /// Programs replaced earlier. One that a window still runs from stays until the next time.
 pub fn remove_leftovers() {
-    let Some(dir) = target().ok().and_then(|t| Some(t.parent()?.to_owned())) else { return };
+    let Some(dir) = own_place().ok().and_then(|t| Some(t.parent()?.to_owned())) else { return };
     for f in std::fs::read_dir(dir).into_iter().flatten().flatten().filter(|f| f.path().extension().is_some_and(|e| e == "old")) {
         let _ = std::fs::remove_file(f.path());
     }
@@ -145,7 +149,12 @@ pub fn remove_leftovers() {
 /// What Windows knows about the program.
 fn register(exe: &Path) -> Result<()> {
     let e = exe.display();
-    set(RUN, NAME, &format!("\"{e}\" host"))?;
+    if service::installed() {
+        // The service starts it.
+        let _ = unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, &place_of(RUN), &HSTRING::from(NAME)) };
+    } else {
+        set(RUN, NAME, &format!("\"{e}\" host"))?;
+    }
     set(LINKS, "", "URL:remote-desktop")?;
     set(LINKS, "URL Protocol", "")?;
     set(&format!(r"{LINKS}\shell\open\command"), "", &format!("\"{e}\" \"%1\""))?;
@@ -170,15 +179,74 @@ fn start_installed(exe: &Path) -> Result<()> {
     Command::new(exe).arg("host").spawn().map(drop).context("The program could not be started.")
 }
 
+/// Why the part that ran as administrator gave up, for the window that is not.
+fn reason_file() -> Result<PathBuf> {
+    Ok(service::folder()?.join("reason.txt"))
+}
+pub fn leave_reason(e: &anyhow::Error) {
+    if let Ok(f) = reason_file() {
+        let _ = std::fs::create_dir_all(f.parent().unwrap_or(&f));
+        let _ = std::fs::write(f, format!("{e:#}"));
+    }
+}
+
+fn set_up_service() -> Result<()> {
+    let before = std::fs::read_to_string(reason_file()?).unwrap_or_default();
+    // From a folder with nothing else in it: Windows also looks for parts of a program next to it, and
+    // anything could lie in Downloads.
+    let dir = own_place()?.with_file_name(format!("set-up-{:016x}", rand::random::<u64>()));
+    std::fs::create_dir_all(&dir)?;
+    let exe = dir.join("remote-desktop.exe");
+    std::fs::copy(std::env::current_exe()?, &exe)?;
+    let r = elevated(&exe, &format!("set-up {}", pipe::my_sid()?));
+    let _ = std::fs::remove_dir_all(&dir);
+    match r {
+        Ok(0) => Ok(()),
+        Ok(_) => {
+            let now = std::fs::read_to_string(reason_file()?).unwrap_or_default();
+            anyhow::bail!("{}", if now.is_empty() || now == before { "Windows did not let the installation finish.".into() } else { now })
+        }
+        Err(_) => anyhow::bail!("Windows needs your permission so your other devices can reach this computer. Try again and choose Yes."),
+    }
+}
+
 fn install() -> Result<()> {
-    let exe = target()?;
+    let own = own_place()?;
     quit_running();
-    let old = place(&exe)?;
-    open_firewall(&exe)?;
-    register(&exe)?;
-    start_installed(&exe)?;
-    if let Some(old) = old {
-        let _ = std::fs::remove_file(old);
+    if let Err(e) = set_up_service() {
+        // Goes on as it was.
+        if service::installed() {
+            let _ = service::start_app();
+        } else if own.exists() {
+            let _ = start_installed(&own);
+        }
+        return Err(e);
+    }
+    register(&service::program()?)?;
+    if own.exists() {
+        let _ = std::fs::rename(&own, own.with_extension(format!("{:08x}.old", rand::random::<u32>())));
+    }
+    remove_leftovers();
+    let up = (0..150).any(|_| {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        running()
+    });
+    ensure!(up, "It is installed but does not start. Restart the computer.");
+    Ok(())
+}
+
+/// Asked for on the page: adds the service to an installation from before there was one.
+pub fn extend() -> Result<()> {
+    host::dpi_aware();
+    // Windows shows its question in front only for the program that is in front itself. For others it
+    // is just an icon that blinks in the taskbar.
+    let (h, t) = window::open(Panel::Installing, |_, _| true);
+    h.to_front();
+    let r = install();
+    h.close();
+    let _ = t.join();
+    if let Err(e) = r {
+        window::tell(&Panel::Failed(e.to_string()));
     }
     Ok(())
 }
@@ -186,7 +254,7 @@ fn install() -> Result<()> {
 /// Started by the running version: takes its place without any window or question. When this one
 /// does not start, the old one comes back.
 pub fn apply_update() -> Result<()> {
-    let exe = target()?;
+    let exe = own_place()?;
     ensure!(exe.exists(), "remote-desktop is not installed");
     quit_running();
     let old = place(&exe);
@@ -238,9 +306,16 @@ pub fn start() -> Result<bool> {
 
 fn remove() -> Result<()> {
     quit_running();
-    if has_rule() {
+    if service::installed() {
+        let code = elevated(&service::program()?, "take-away").map_err(|_| {
+            let _ = service::start_app();
+            anyhow::anyhow!("Windows needs your permission to remove it. Try again and choose Yes.")
+        })?;
+        ensure!(code == 0, "Windows did not let it be removed completely. Restart the computer and try again.");
+    } else if has_rule() {
         // Declining only leaves an unused rule behind.
-        let _ = elevated(w!("netsh.exe"), &format!("advfirewall firewall delete rule name={NAME}"));
+        let netsh = PathBuf::from(std::env::var_os("SystemRoot").context("no SystemRoot")?).join(r"System32\netsh.exe");
+        let _ = elevated(&netsh, &format!("advfirewall firewall delete rule name={NAME}"));
     }
     unsafe {
         let r = RegDeleteKeyValueW(HKEY_CURRENT_USER, &place_of(RUN), &HSTRING::from(NAME));
@@ -274,6 +349,16 @@ fn delete_program_soon() -> Result<()> {
     Ok(())
 }
 
+/// As before there was a service, which is how older versions still update.
+#[cfg(feature = "dev")]
+fn install_own() -> Result<()> {
+    let exe = own_place()?;
+    quit_running();
+    place(&exe)?;
+    register(&exe)?;
+    start_installed(&exe)
+}
+
 /// Installs, updates and removes for real, leaving out only what needs administrator rights.
 #[cfg(feature = "dev")]
 pub fn trial() -> Result<()> {
@@ -290,7 +375,7 @@ pub fn trial() -> Result<()> {
     };
     let mut result = Ok(());
     for what in ["installed", "updated while running"] {
-        result = result.and_then(|_| install()).and_then(|_| {
+        result = result.and_then(|_| install_own()).and_then(|_| {
             std::thread::sleep(std::time::Duration::from_millis(1500));
             println!("{what}: running {}, shortcuts {:?}, page gets {}", running(), shortcuts()?.map(|s| s.exists()), ask()?);
             ensure!(running(), "not running");
@@ -306,8 +391,9 @@ pub fn trial() -> Result<()> {
 
 pub fn uninstall() -> Result<()> {
     host::dpi_aware();
+    let own = !service::installed();
     with_progress(Panel::Remove, Panel::Removed, remove);
-    if !shortcuts()?[0].exists() {
+    if own && !shortcuts()?[0].exists() {
         delete_program_soon()?;
     }
     Ok(())

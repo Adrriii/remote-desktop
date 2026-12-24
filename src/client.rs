@@ -67,6 +67,9 @@ pub struct Client {
     address: Mutex<Option<String>>,
     /// Started for one address, so no other PC is opened in its place.
     only_address: AtomicBool,
+    began: Instant,
+    /// How the last connection ended, to tell the other computer once there is one again.
+    ended: Mutex<Option<(String, Instant)>>,
     pin: Mutex<Option<String>>,
     pin_cv: Condvar,
 }
@@ -108,6 +111,8 @@ impl Client {
             target,
             address: Mutex::new(None),
             only_address: AtomicBool::new(false),
+            began: Instant::now(),
+            ended: Mutex::default(),
             pin: Mutex::new(None),
             pin_cv: Condvar::new(),
         })
@@ -163,11 +168,17 @@ impl Client {
             let v = self.view.lock().unwrap();
             match known {
                 _ if v.seen => Stage::Lost(v.host.clone()),
+                Some(name) if slow && self.can_wake() => Stage::Waking(name),
                 Some(name) => Stage::Connecting(name, slow),
                 None => Stage::Finding(slow),
             }
         };
         self.show(s);
+    }
+
+    /// Whether it may still wake up. Starting up from sleep takes some computers a minute.
+    fn can_wake(&self) -> bool {
+        self.began.elapsed() < Duration::from_secs(75) && self.peers().first().is_some_and(|p| crate::wake::is_known(&p.id))
     }
 
     /// Runs forever. `address` skips the search.
@@ -179,6 +190,7 @@ impl Client {
         *self.address.lock().unwrap() = address;
         let mut wrong: Option<String> = None;
         let mut searching = Instant::now();
+        let mut called: Option<Instant> = None;
         loop {
             while self.paused.load(Relaxed) {
                 std::thread::sleep(Duration::from_millis(50));
@@ -192,6 +204,13 @@ impl Client {
                 Err(e) => eprintln!("{e:#}"),
             }
             if !self.paused.load(Relaxed) {
+                // It may be asleep. Not after that, as somebody may just have sent it to sleep.
+                if searching.elapsed() < Duration::from_secs(90) && called.is_none_or(|t| t.elapsed() > Duration::from_secs(10)) {
+                    called = Some(Instant::now());
+                    if let Some(p) = self.peers().into_iter().next().filter(|_| !self.only_address.load(Relaxed)) {
+                        std::thread::spawn(move || crate::wake::ask(&p.id));
+                    }
+                }
                 self.show_waiting(searching.elapsed() > Duration::from_secs(6));
                 std::thread::sleep(Duration::from_millis(300));
             }
@@ -244,12 +263,11 @@ impl Client {
         // A PC that forgot this computer pairs again; without any pairing the first PC found does.
         let addr = match (unknown, &typed) {
             (Some(a), _) => a,
+            // It was open a moment ago, so it is only away.
+            (None, Some(_)) if self.view.lock().unwrap().seen => return Ok(false),
             (None, Some(t)) => match resolve(t) {
                 Ok(a) if TcpStream::connect_timeout(&a, Duration::from_millis(1500)).is_ok() => a,
                 _ if self.only_address.load(Relaxed) => {
-                    if self.view.lock().unwrap().seen {
-                        return Ok(false);
-                    }
                     self.show(Stage::Refused(format!("Nothing answers at {t}. Trying again in a moment.")));
                     std::thread::sleep(Duration::from_secs(3));
                     return Ok(true);
@@ -290,7 +308,10 @@ impl Client {
             Ok(Some(s)) => s,
             r => {
                 self.show(match r {
-                    Err(e) => Stage::Refused(format!("{e}. Trying again in a moment.")),
+                    Err(e) => {
+                        eprintln!("{addr}: {e:#}");
+                        Stage::Refused("That computer does not answer right now. Trying again in a moment.".into())
+                    }
                     _ => Stage::LetIn,
                 });
                 std::thread::sleep(Duration::from_secs(3));
@@ -316,7 +337,7 @@ impl Client {
         Ok(())
     }
 
-    fn session(self: &Arc<Self>, mut tx: net::Tx, mut rx: net::Rx, sock: TcpStream, peer: &net::Peer) -> Result<()> {
+    fn session(self: &Arc<Self>, mut tx: net::Tx, mut rx: net::Rx, sock: net::Link, peer: &net::Peer) -> Result<()> {
         // The host pings every 500 ms, so silence means the link is gone.
         sock.set_read_timeout(Some(Duration::from_millis(2500)))?;
         let out = Arc::new(Outbox::default());
@@ -325,13 +346,18 @@ impl Client {
             out.urgent(to_host::AUDIO, vec![1]);
         }
         let writer = {
-            let (out, sock) = (out.clone(), sock.try_clone()?);
+            let (out, sock) = (out.clone(), sock.clone());
             std::thread::spawn(move || {
                 let _ = out.run(&mut tx);
                 let _ = sock.shutdown(std::net::Shutdown::Both);
             })
         };
+        let last = self.ended.lock().unwrap().take();
+        let last = last.map_or("first connection".into(), |(why, at)| format!("back after {} ms, had ended with: {why}", at.elapsed().as_millis()));
+        out.urgent(both::HEALTH, format!("version {}, running for {} s, {last}", crate::update::VERSION, self.began.elapsed().as_secs()).into_bytes());
         let r = self.receive(&mut rx, &out, peer);
+        let why = r.as_ref().err().map_or("closed".into(), |e| format!("{e:#}"));
+        *self.ended.lock().unwrap() = Some((format!("{why}; {}", out.health.summary()), Instant::now()));
         out.close();
         let _ = sock.shutdown(std::net::Shutdown::Both);
         let _ = writer.join();
@@ -343,8 +369,24 @@ impl Client {
         let mut inbox = Inbox::default();
         let mut sound: Option<mpsc::SyncSender<Vec<u8>>> = None;
         let mut first = true;
+        let (mut looked, mut told) = (Instant::now(), Instant::now());
+        // Since when the window has a picture that it did not take yet.
+        let mut offered: Option<Instant> = None;
         loop {
-            let (kind, b) = rx.recv()?;
+            let asked = Instant::now();
+            let r = rx.recv();
+            // Something comes at least every half second, so only what is beyond that counts.
+            out.health.took("silence", asked.elapsed().saturating_sub(Duration::from_millis(500)));
+            let (kind, b) = r?;
+            if looked.elapsed() > Duration::from_secs(1) {
+                looked = Instant::now();
+                if let Some(t) = out.health.felt() {
+                    out.urgent(both::HEALTH, t.into_bytes());
+                } else if told.elapsed() > crate::health::EVERY {
+                    told = Instant::now();
+                    out.urgent(both::HEALTH, out.health.summary().into_bytes());
+                }
+            }
             match kind {
                 to_viewer::HELLO => {
                     ensure!(b.len() >= 5, "bad hello");
@@ -377,7 +419,12 @@ impl Client {
                 to_viewer::TILES => groups.push(b),
                 to_viewer::FRAME => {
                     let id = u32::from_le_bytes(b[..].try_into().context("bad frame end")?);
+                    let began = Instant::now();
                     let mut v = self.view.lock().unwrap();
+                    match offered.filter(|_| v.ack.is_some()) {
+                        Some(t) => out.health.took("window", t.elapsed()),
+                        None => offered = Some(began),
+                    }
                     let c = Canvas::new(&mut v.frame);
                     let rects: Result<Vec<_>> = groups.par_iter().map(|g| decode(g, c)).collect();
                     v.damage.extend(rects?.into_iter().flatten());
@@ -386,6 +433,7 @@ impl Client {
                     v.seen = true;
                     drop(v);
                     groups.clear();
+                    out.health.took("unpack", began.elapsed());
                     (self.wake)();
                 }
                 to_viewer::CHECK => {
@@ -430,11 +478,13 @@ impl Client {
                         sound = None;
                     }
                 }
+                both::ECHO => out.urgent(both::ECHO, b),
                 to_viewer::NOTE => self.note(String::from_utf8_lossy(&b).into()),
                 to_viewer::ADDRESSES => {
                     let new = String::from_utf8_lossy(&b).into_owned();
                     let valid = new.split(',').filter(|a| a.parse::<SocketAddr>().is_ok_and(|a| net::is_local(a.ip())));
                     learn(peer, valid)?;
+                    crate::wake::learn(&peer.id, new.split(','));
                 }
                 both::VERSION => {
                     out.urgent(both::VERSION, crate::update::VERSION.into());

@@ -1115,6 +1115,11 @@ impl<D: Window> App<D> {
                 self.mouse_here = false;
                 self.save_prefs();
             }
+            Action::Attention => {
+                self.held = None;
+                self.client.send(to_host::ATTENTION, &[]);
+                self.options_open = false;
+            }
             Action::PrintScreen => {
                 self.send_key(99, true);
                 self.send_key(99, false);
@@ -1220,7 +1225,7 @@ impl<D: Window> App<D> {
             }
             // Keys meant for the other computer may still arrive just after the screen was taken over.
             28 | 96 if self.stage_since.elapsed() > Duration::from_secs(1) => self.act(Action::Go),
-            1 if matches!(self.stage, Stage::Finding(_) | Stage::Connecting(..) | Stage::Pin(..) | Stage::Pairing | Stage::LetIn | Stage::Refused(_)) => self.closed = true,
+            1 if matches!(self.stage, Stage::Finding(_) | Stage::Connecting(..) | Stage::Waking(_) | Stage::Pin(..) | Stage::Pairing | Stage::LetIn | Stage::Refused(_)) => self.closed = true,
             // Keys that give a dot on common layouts.
             39 | 51 | 52 | 83 if max == 15 && self.typed.len() < max => self.typed.push('.'),
             _ => {

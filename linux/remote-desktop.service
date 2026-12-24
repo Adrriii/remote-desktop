@@ -1,0 +1,16 @@
+[Unit]
+Description=remote-desktop: lets your other computers open this one before you sign in and when it is locked
+After=systemd-user-sessions.service
+
+[Service]
+ExecStart=/usr/bin/remote-desktop service
+Restart=always
+RestartSec=1
+RuntimeDirectory=remote-desktop
+StateDirectory=remote-desktop
+Environment=REMOTE_DESKTOP_DIR=/var/lib/remote-desktop MESA_SHADER_CACHE_DISABLE=true
+ProtectHome=yes
+ProtectSystem=full
+
+[Install]
+WantedBy=multi-user.target

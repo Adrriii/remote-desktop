@@ -1,2 +1,6 @@
 [target.x86_64-unknown-linux-musl]
 linker = "rust-lld"
+
+# A fresh Windows does not have Microsoft's C runtime, so it goes into the program.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

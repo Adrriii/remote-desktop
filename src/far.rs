@@ -153,6 +153,7 @@ pub fn heard(from: Id, text: String) {
     match text.lines().next() {
         Some("answer") => give(&ANSWERS),
         Some("fallback") => give(&FALLBACKS),
+        Some("wake") => crate::wake::asked(&text),
         Some("ask") => {
             runtime().spawn(async move {
                 static BUSY: Semaphore = Semaphore::const_new(8);

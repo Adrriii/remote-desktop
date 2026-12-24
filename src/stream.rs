@@ -2,11 +2,12 @@
 //! actually do sits behind `Machine`, so the same engine runs on Windows and in the Linux tests.
 use crate::client::picture_hash;
 use crate::codec::{Frame, TILE, encode_exact, encode_jpeg, is_photo};
+use crate::health;
 use crate::net::{self, Door, Inbox, Outbox, both, to_host, to_viewer};
 use anyhow::{Context, Result, ensure};
 use rayon::prelude::*;
 use std::collections::{HashSet, VecDeque};
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpListener;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -96,6 +97,18 @@ pub trait Machine: Send + Sync + 'static {
     /// Lets the person choose files to send to the viewer.
     fn pick_files(&self);
     fn input(&self, i: Input);
+    /// Ctrl+Alt+Del, which some systems keep from ordinary programs.
+    fn attention(&self) {
+        for down in [true, false] {
+            for k in [29, 56, 111] {
+                self.input(Input::Key(k, down));
+            }
+        }
+    }
+    /// Whether somebody is signed in here to receive files.
+    fn takes_files(&self) -> bool {
+        true
+    }
     fn set_clipboard(&self, text: &str);
     /// Sends clipboard changes for as long as the session lives.
     fn watch_clipboard(&self, s: &Session);
@@ -205,10 +218,11 @@ pub struct Session {
     pub id: net::Id,
     stop: AtomicBool,
     pub out: Arc<Outbox>,
-    sock: TcpStream,
+    sock: net::Link,
     acks: Mutex<Acks>,
     want: AtomicUsize,
     refresh: AtomicBool,
+    since: Instant,
     pub audio: AtomicBool,
     /// Position and size of the shown screen on the machine's desktop.
     area: Mutex<(i32, i32, i32, i32)>,
@@ -277,11 +291,14 @@ pub fn serve(listener: TcpListener, door: Door, machine: Arc<dyn Machine>) -> Re
     Ok(())
 }
 
-fn files(mut tx: net::Tx, mut rx: net::Rx, s: TcpStream, m: &dyn Machine) -> Result<()> {
+fn files(mut tx: net::Tx, mut rx: net::Rx, s: net::Link, m: &dyn Machine) -> Result<()> {
     s.set_read_timeout(Some(Duration::from_secs(30)))?;
     let mut inbox = Inbox::default();
     loop {
         let Ok((kind, b)) = rx.recv() else { return Ok(()) };
+        if !m.takes_files() {
+            return tx.send(both::FILE_END, b"Nobody is signed in there to receive files.");
+        }
         match inbox.take(kind, &b) {
             Ok(None) => {}
             Ok(Some(p)) => {
@@ -296,7 +313,7 @@ fn files(mut tx: net::Tx, mut rx: net::Rx, s: TcpStream, m: &dyn Machine) -> Res
     }
 }
 
-fn view(peer: &net::Peer, mut tx: net::Tx, mut rx: net::Rx, sock: TcpStream, m: &Arc<dyn Machine>) -> Result<()> {
+fn view(peer: &net::Peer, mut tx: net::Tx, mut rx: net::Rx, sock: net::Link, m: &Arc<dyn Machine>) -> Result<()> {
     sock.set_read_timeout(Some(Duration::from_millis(2500)))?;
     let far = sock.peer_addr().is_ok_and(crate::far::is_far);
     let rate = if far { START_RATE_FAR } else { START_RATE.load(Relaxed) as f64 };
@@ -309,6 +326,7 @@ fn view(peer: &net::Peer, mut tx: net::Tx, mut rx: net::Rx, sock: TcpStream, m: 
         acks: Mutex::new(Acks { waiting: VecDeque::new(), far: far.then(Far::new), rate, delay: vec![] }),
         want: AtomicUsize::new(0),
         refresh: AtomicBool::new(false),
+        since: Instant::now(),
         audio: AtomicBool::new(false),
         area: Mutex::new((0, 0, 1, 1)),
     });
@@ -324,12 +342,13 @@ fn view(peer: &net::Peer, mut tx: net::Tx, mut rx: net::Rx, sock: TcpStream, m: 
     }
     m.connected(Some(&s.name));
     s.out.urgent(both::VERSION, crate::update::VERSION.into());
-    s.out.urgent(to_viewer::ADDRESSES, net::my_addresses().join(",").into_bytes());
+    s.out.urgent(to_viewer::ADDRESSES, crate::wake::my_places().into_bytes());
     let spawn = |f: fn(&Session, &dyn Machine)| {
         let (s, m) = (s.clone(), m.clone());
         std::thread::spawn(move || f(&s, &*m))
     };
-    let mut threads = vec![spawn(video), spawn(|s, m| m.sound(s)), spawn(outgoing_files), spawn(|s, m| m.watch_clipboard(s))];
+    health::write(&format!("{} connected, {}, version {}", s.name, if far { "over the internet" } else { "in the same network" }, crate::update::VERSION));
+    let mut threads = vec![spawn(video), spawn(watch_over), spawn(|s, m| m.sound(s)), spawn(outgoing_files), spawn(|s, m| m.watch_clipboard(s))];
     {
         let s = s.clone();
         threads.push(std::thread::spawn(move || {
@@ -338,11 +357,34 @@ fn view(peer: &net::Peer, mut tx: net::Tx, mut rx: net::Rx, sock: TcpStream, m: 
         }));
     }
     let r = input(&s, &mut rx, &**m);
+    let unseen = s.acks.lock().unwrap().waiting.front().map_or(0, |w| w.2.elapsed().as_millis());
+    let why = r.as_ref().err().map_or("ended here".into(), |e| format!("{e:#}"));
+    health::write(&format!("{} gone: {why}; oldest unseen picture {unseen} ms; {}", s.name, s.out.health.summary()));
     s.end();
     for t in threads {
         let _ = t.join();
     }
     r
+}
+
+/// Times the network once a second, and notes what was slow.
+fn watch_over(s: &Session, _: &dyn Machine) {
+    let mut told = Instant::now();
+    while s.live() {
+        s.out.urgent(both::ECHO, (s.since.elapsed().as_millis() as u64).to_le_bytes().to_vec());
+        for _ in 0..10 {
+            if s.live() {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        }
+        if let Some(t) = s.out.health.felt() {
+            health::write(&t);
+        }
+        if told.elapsed() > health::EVERY {
+            told = Instant::now();
+            health::write(&s.out.health.summary());
+        }
+    }
 }
 
 // ---------------------------------------------------------------- picture
@@ -467,6 +509,12 @@ impl Source for Together {
     }
 }
 
+/// A whole picture as it would be sent, for measuring.
+#[cfg(all(feature = "dev", windows))]
+pub fn pack_all(f: &Frame) -> usize {
+    (0..f.tiles()).collect::<Vec<_>>().par_chunks(8).map(|g| encode_exact(f, g, false).len()).sum()
+}
+
 /// Streams what is asked for until that, or the screens themselves, change.
 fn stream(s: &Session, m: &dyn Machine, before: &mut Vec<Screen>) -> Result<()> {
     let layout = m.layout();
@@ -477,8 +525,10 @@ fn stream(s: &Session, m: &dyn Machine, before: &mut Vec<Screen>) -> Result<()> 
     // Unless something else was asked for in the meantime.
     let _ = s.want.compare_exchange(asked, want, Relaxed, Relaxed);
     *before = all.clone();
-    let protected = "That computer is showing a protected screen, such as an admin prompt or the lock screen.\nThe picture comes back when that closes.";
-    let mut source: Box<dyn Source> = if want == ALL as usize { Box::new(Together::open(&all, m).context(protected)?) } else { m.open(&all[want]).context(protected)? };
+    let protected = "That computer is showing a protected screen, such as an administrator prompt or the lock screen.\nTo open these too, click Turn on under \u{201c}This device\u{201d} on its own page, once.";
+    let opened = if want == ALL as usize { Together::open(&all, m).map(|t| Box::new(t) as Box<dyn Source>) } else { m.open(&all[want]) };
+    // Elsewhere there are other reasons, which they say themselves.
+    let mut source = if cfg!(windows) { opened.context(protected)? } else { opened? };
     let (w, h) = (source.shot().cur.w, source.shot().cur.h);
     let (x, y) = if want == ALL as usize { (all.iter().map(|s| s.x).min().unwrap_or(0), all.iter().map(|s| s.y).min().unwrap_or(0)) } else { (all[want].x, all[want].y) };
     *s.area.lock().unwrap() = (x, y, w as i32, h as i32);
@@ -510,10 +560,12 @@ fn stream(s: &Session, m: &dyn Machine, before: &mut Vec<Screen>) -> Result<()> 
     while s.live() && s.want.load(Relaxed) == want {
         let refining = soft.contains(&true);
         let pending = source.shot().changed.contains(&true);
-        if source.next(if pending || refining { 1 } else { 8 })? == Got::Lost {
+        let (wait, asked) = (if pending || refining { 1 } else { 8 }, Instant::now());
+        if source.next(wait)? == Got::Lost {
             return Ok(());
         }
         let now = Instant::now();
+        s.out.health.took("fetch", (now - asked).saturating_sub(Duration::from_millis(wait as u64)));
         if now - looked_at > Duration::from_secs(1) {
             looked_at = now;
             if m.layout() != layout {
@@ -615,6 +667,7 @@ fn stream(s: &Session, m: &dyn Machine, before: &mut Vec<Screen>) -> Result<()> 
             }
             continue;
         }
+        s.out.health.took("pack", now.elapsed());
         let size = groups.iter().map(Vec::len).sum();
         frame = frame.wrapping_add(1);
         s.acks.lock().unwrap().sent(frame, size, now);
@@ -637,6 +690,7 @@ fn acknowledge(s: &Session, id: u32) {
     let all: usize = a.waiting.drain(..=at).map(|w| w.1).sum();
     let took = sent.elapsed().as_secs_f64().max(0.0005);
     a.delay.push(took * 1000.0);
+    s.out.health.took("seen", sent.elapsed());
     if a.far.is_some() {
         a.confirmed(id, all, took, Instant::now());
         return;
@@ -654,6 +708,7 @@ fn acknowledge(s: &Session, id: u32) {
 fn input(s: &Session, rx: &mut net::Rx, m: &dyn Machine) -> Result<()> {
     let mut held: HashSet<(bool, u16)> = HashSet::new();
     let mut inbox = Inbox::default();
+    let mut told = Instant::now() - Duration::from_secs(1);
     let r = loop {
         let (kind, b) = match rx.recv() {
             Ok(x) => x,
@@ -685,9 +740,23 @@ fn input(s: &Session, rx: &mut net::Rx, m: &dyn Machine) -> Result<()> {
                 }
             }
             (to_host::RELEASE, _) => release(&mut held, m),
+            (to_host::ATTENTION, _) => {
+                release(&mut held, m);
+                m.attention();
+            }
             (to_host::PICK, _) => m.pick_files(),
+            (both::ECHO, 8) => {
+                let sent = Duration::from_millis(u64::from_le_bytes(b[..].try_into()?));
+                s.out.health.took("network", s.since.elapsed().saturating_sub(sent));
+            }
+            (both::HEALTH, _) if told.elapsed() > Duration::from_millis(500) => {
+                told = Instant::now();
+                health::write(&format!("  {}: {}", s.name, health::clean(&b)));
+            }
             (both::VERSION, _) => crate::update::heard_of(&String::from_utf8_lossy(&b)),
             (both::CLIPBOARD, _) => m.set_clipboard(&String::from_utf8_lossy(&b)),
+            (both::FILE_BEGIN, _) if !m.takes_files() => s.out.urgent(to_viewer::NOTE, "Nobody is signed in there to receive files.".into()),
+            (both::FILE_DATA | both::FILE_END, _) if !m.takes_files() => {}
             (both::FILE_BEGIN | both::FILE_DATA | both::FILE_END, _) => match inbox.take(kind, &b) {
                 Ok(Some(p)) => {
                     m.received(&p);

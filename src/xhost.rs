@@ -95,7 +95,7 @@ impl Pc {
 }
 
 /// The product name in a monitor's description of itself.
-fn product(edid: &[u8]) -> Option<String> {
+pub fn product(edid: &[u8]) -> Option<String> {
     let d = edid.get(54..126)?.chunks_exact(18).find(|d| d[..4] == [0, 0, 0, 0xfc])?;
     let s: String = d[5..].iter().take_while(|&&b| b != b'\n').map(|&b| b as char).collect();
     Some(s.trim().to_owned()).filter(|s| !s.is_empty())
@@ -152,20 +152,8 @@ impl Machine for Pc {
         }
     }
     fn watch_clipboard(&self, s: &Session) {
-        let Some(c) = &self.clip else { return };
-        let (out, last, since) = (s.out.clone(), self.copied.clone(), Instant::now());
-        c.when_copied(move |t| {
-            let mut last = last.lock().unwrap();
-            if *last != t {
-                // What was copied before the viewer connected stays where it is.
-                if since.elapsed() > Duration::from_millis(700) {
-                    out.urgent(both::CLIPBOARD, t.clone().into_bytes());
-                }
-                *last = t;
-            }
-        });
-        while s.live() {
-            std::thread::sleep(Duration::from_millis(150));
+        if let Some(c) = &self.clip {
+            watch_clip(c, &self.copied, s);
         }
     }
     fn sound(&self, s: &Session) {
@@ -179,6 +167,24 @@ impl Machine for Pc {
     }
     fn received(&self, file: &std::path::Path) {
         linux::received(file);
+    }
+}
+
+/// Sends what is copied for as long as the session lives.
+pub fn watch_clip(c: &Clip, copied: &Arc<Mutex<String>>, s: &Session) {
+    let (out, last, since) = (s.out.clone(), copied.clone(), Instant::now());
+    c.when_copied(move |t| {
+        let mut last = last.lock().unwrap();
+        if *last != t {
+            // What was copied before the viewer connected stays where it is.
+            if since.elapsed() > Duration::from_millis(700) {
+                out.urgent(both::CLIPBOARD, t.clone().into_bytes());
+            }
+            *last = t;
+        }
+    });
+    while s.live() {
+        std::thread::sleep(Duration::from_millis(150));
     }
 }
 
@@ -288,7 +294,7 @@ impl Grab {
 }
 
 /// X11 pointers come multiplied by their opacity.
-fn straight(p: u32) -> u32 {
+pub fn straight(p: u32) -> u32 {
     let a = p >> 24;
     if a == 0 {
         return 0;

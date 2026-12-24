@@ -391,6 +391,7 @@ pub enum Stage {
     Finding(bool),
     /// Reaching a known one; `true` once that takes unusually long.
     Connecting(String, bool),
+    Waking(String),
     /// Waiting for the PIN: its name, and what went wrong last time.
     Pin(String, Option<String>),
     Pairing,
@@ -411,7 +412,7 @@ impl Stage {
         matches!(self, Stage::Finding(true) | Stage::Connecting(_, true))
     }
     pub fn moves(&self) -> bool {
-        matches!(self, Stage::Finding(_) | Stage::Connecting(..) | Stage::Pairing | Stage::Lost(_))
+        matches!(self, Stage::Finding(_) | Stage::Connecting(..) | Stage::Waking(_) | Stage::Pairing | Stage::Lost(_))
     }
 }
 
@@ -428,6 +429,7 @@ pub enum Action {
     SystemKeys,
     FreeMouse,
     PrintScreen,
+    Attention,
     KeepTabs,
     Upload,
     Download,
@@ -451,6 +453,7 @@ pub fn stage(p: &mut Paint, s: &Stage, typed: &str, t: f32, over_picture: bool, 
         Stage::Finding(false) => ("Looking for your devices".into(), "Searching your network for remote-desktop.".into()),
         Stage::Finding(true) => ("No device found yet".into(), "Check that it is switched on and that remote-desktop is installed on it. On another network, both have to be signed in to your account. Still searching.".into()),
         Stage::Connecting(name, false) => (p.clip(Face::Bold, 26.0, name, text_width), "Connecting…".into()),
+        Stage::Waking(name) => (format!("Waking {}", p.clip(Face::Bold, 26.0, name, text_width - 110.0)), "It seems to be asleep. This can take a minute.".into()),
         Stage::Connecting(name, true) => (format!("{} is not answering", p.clip(Face::Bold, 26.0, name, text_width - 180.0)), "Check that it is switched on, awake and connected to the internet. Still trying.".into()),
         Stage::Pin(name, _) => (format!("Connect to {}", p.clip(Face::Bold, 26.0, name, text_width - 140.0)), "Type the 6-digit PIN shown on its screen. It is only needed once: after that, both computers can open each other.".into()),
         Stage::Pairing => ("Pairing".into(), "Exchanging keys.".into()),
@@ -706,7 +709,8 @@ pub fn options(p: &mut Paint, o: &Options, hover: Option<Action>) -> (Hits, f32)
     section(p, &mut y, "Mouse and keyboard");
     check(p, &mut hits, &mut y, o.free_mouse, Action::FreeMouse, "Free mouse", "The mouse crosses to the other computer's other monitors. Ctrl+Alt brings it back here, and so does resting it at the top edge in full screen.");
     check(p, &mut hits, &mut y, o.system_keys, Action::SystemKeys, "Send system keys", "In full screen, shortcuts such as Alt+Tab go to the other computer.");
-    press(p, &mut hits, area(left, y, w - left * 2.0, 36.0), Action::PrintScreen, Icon::Keyboard, "Press Print Screen");
+    press(p, &mut hits, area(left, y, half, 36.0), Action::Attention, Icon::Keyboard, "Ctrl+Alt+Del");
+    press(p, &mut hits, area(left + half + 10.0, y, half, 36.0), Action::PrintScreen, Icon::Keyboard, "Print Screen");
     y += 52.0;
     section(p, &mut y, "Files and clipboard");
     press(p, &mut hits, area(left, y, half, 36.0), Action::Upload, Icon::Upload, "Upload file");
@@ -794,12 +798,12 @@ pub fn panel(p: &mut Paint, s: &Panel, t: f32, hover: Option<Action>) -> Hits {
             p.arc(cx, 114.0, 50.0, 3.0, 0.0, 0.9999, RAISED);
             p.arc(cx, 114.0, 50.0, 3.0, (t * 0.7).fract(), 0.22, ACCENT);
             p.centered(Face::Bold, 20.0, cx, 212.0, TEXT, "Installing");
-            p.paragraph(Face::Regular, 14.0, cx, 238.0, SOFT, "Windows asks once for permission to accept connections from your own network.", 340.0);
+            p.paragraph(Face::Regular, 14.0, cx, 238.0, SOFT, "Windows asks once for your permission.", 340.0);
         }
         _ => {
             let (title, body): (&str, String) = match s {
-                Panel::Install => ("Install remote-desktop", "Open this computer from your other devices, and them from here. It starts when you log in, and only devices you pair with a PIN can connect.".into()),
-                Panel::Installed => ("This computer is ready", "Your devices are listed at remote.adri-web.dev. To add one, click \u{201c}Let a new device in\u{201d} there.".into()),
+                Panel::Install => ("Install remote-desktop", "Open this computer from your other devices, and them from here. It starts with the computer, so they can also open the sign-in screen and answer administrator prompts.".into()),
+                Panel::Installed => ("This computer is ready", "Your devices are listed at remote.adri-web.dev. Sign in there and this one is among them.".into()),
                 Panel::Remove => ("Remove remote-desktop?", "Your other devices will no longer be able to open this computer, nor it them.".into()),
                 Panel::Removed => ("remote-desktop is removed", "You can install it again at any time from remote.adri-web.dev.".into()),
                 Panel::Failed(e) => ("That did not work", e.clone()),

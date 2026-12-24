@@ -124,21 +124,24 @@ function overview() {
   if (signedOut && !alone) return [signIn(), h('p', { class: 'lead' }, h('button', { class: 'link', onclick: () => { memory.set('alone', '1'); draw(); } }, 'Use it without an account'))];
   const list = data.devices.filter(d => !member || d.paired).map(d => device({
     id: d.id, name: d.name, icon: 'screen', on: d.online, tools: d.paired,
-    state: opening === d.id ? 'Opening…' : !d.paired ? 'New. Click “Let a new device in” on it, then open it here' : d.online ? 'Online' : 'Offline',
+    state: opening === d.id ? 'Opening…' : !d.paired ? 'New. Click “Let a new device in” on it, then open it here' : d.online ? 'Online' : d.wakes ? 'Asleep or off. Opening it tries to wake it' : 'Offline',
     open: () => open(d.id),
   }));
   const viewer = data.paired?.find(p => p.id === data.viewer || p.name === data.viewer);
   const mine = data.viewer ? [`${viewer?.name || 'A device'} is connected`, !old && ['Disconnect', '/disconnect']]
     : { ask: ['Has to be allowed once before other devices can open it', ['Allow', '/share']],
       asks: ['Ready. Its desktop asks for permission each time it is opened'],
-      no: ['Other devices cannot open it: its desktop does not support that. On Wayland, GNOME and KDE Plasma do'] }[data.sharing] || [`Ready to be opened from your ${member ? 'other' : 'paired'} devices`];
+      no: ['Other devices cannot open it yet. Turn that on below'] }[data.sharing] || [`Ready to be opened from your ${member ? 'other' : 'paired'} devices`];
   return [
     signedOut && signIn(),
     !(old && data.host) && h('section', {}, h('h2', {}, 'Remote devices'),
       list.length ? h('ul', { class: 'devices' }, list)
         : h('p', { class: 'lead' }, member ? 'No other computer yet. Each one appears here once you sign in on it.' : 'No other computer found on this network yet. They appear here by themselves once remote-desktop is installed on them. To reach them from anywhere, sign in.')),
     !(old && !data.host) && h('section', {}, h('h2', {}, 'This device'),
-      h('ul', { class: 'devices' }, device({ id: data.id || 'me', name: data.name, icon: 'screen', on: !['ask', 'no'].includes(data.sharing), tools: member ? 'rename' : false, state: mine[0], action: mine[1] }))),
+      h('ul', { class: 'devices' }, device({ id: data.id || 'me', name: data.name, icon: 'screen', on: !['ask', 'no'].includes(data.sharing), tools: member ? 'rename' : false, state: mine[0], action: mine[1] })),
+      data.extended === false && h('div', { class: 'note' },
+        h('p', {}, 'Also open it when it is locked or nobody is signed in', h('small', {}, 'And answer its administrator prompts. This computer asks you once for permission.')),
+        h('button', { onclick: () => act('/extend') }, 'Turn on'))),
     data.paired?.length > 0 && h('section', {}, h('h2', {}, 'Can open this device'),
       h('ul', { class: 'devices' }, data.paired.map(p => device({ ...p, icon: 'screen', on: p === viewer, guest: true, state: p === viewer ? 'Connected' : 'Paired' })))),
     member && h('section', {}, h('h2', {}, 'Add another computer'),

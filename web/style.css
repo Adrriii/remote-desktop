@@ -83,6 +83,7 @@ button:disabled { opacity: .6; cursor: default; }
 .note { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px 24px; background: var(--panel); border-radius: 12px; padding: 16px 20px; }
 .note p { flex: 1 1 280px; }
 .lead + .note, .note + .link { margin-top: 24px; }
+.devices + .note { margin-top: 12px; }
 .copy { flex: 1 1 100%; display: flex; flex-wrap: wrap; gap: 12px; }
 .copy input { flex: 1 1 240px; }
 .note + .buttons { margin-top: 24px; }

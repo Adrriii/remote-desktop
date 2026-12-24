@@ -69,6 +69,14 @@ fn read_offer(text: &str, key: &str) -> Result<Offer> {
     Ok(Offer { version: line("version")?.into(), hash: hash.into(), size: size.parse()? })
 }
 
+/// The version that `offer` is about, if it is newer than this one and `program` is really it.
+pub fn check(offer: &str, program: &[u8]) -> Result<String> {
+    let o = read_offer(offer, &my_key())?;
+    ensure!(is_newer(&o.version, VERSION), "not newer");
+    ensure!(program.len() as u64 == o.size && hash(program) == o.hash, "not the program it says");
+    Ok(o.version)
+}
+
 fn my_key() -> String {
     dev_setting("REMOTE_DESKTOP_UPDATE_KEY").unwrap_or_else(|| KEY.into())
 }
@@ -253,8 +261,15 @@ pub fn note_failure(version: &str) {
 
 /// The new program puts itself in place of this one and starts, or brings this one back.
 #[cfg(windows)]
-fn apply(_: &str) -> Result<()> {
+fn apply(version: &str) -> Result<()> {
     let file = program_file();
+    // The standby in place of the app comes here too.
+    if crate::service::installed() || crate::host::standing_by() {
+        note_failure(version); // taken back once it runs
+        crate::service::replace(&std::fs::read_to_string(folder().join("update"))?, &file)?;
+        std::thread::sleep(Duration::from_secs(60));
+        bail!("the new version did not take over")
+    }
     Command::new(&file).arg("apply-update").spawn().context("could not start it")?;
     // It asks this program to quit within moments.
     std::thread::sleep(Duration::from_secs(if net::trial() { 15 } else { 60 }));
@@ -270,12 +285,24 @@ fn clean_up() {
         }
     }
     crate::install::remove_leftovers();
+    let mine = format!("{VERSION} ");
+    if std::fs::read_to_string(failures()).is_ok_and(|t| t.lines().any(|l| l.starts_with(&mine))) {
+        let _ = std::fs::remove_file(failures());
+    }
 }
 
 /// Installed programs belong to the system, and replacing them would ask for the password each time.
 /// So the new version runs from the person's own folder: see `run_newest`.
 #[cfg(target_os = "linux")]
 fn apply(version: &str) -> Result<()> {
+    // The service first, which checks it for itself. It ends whatever stands in for the app.
+    if crate::system::installed() {
+        crate::system::replace(&std::fs::read_to_string(folder().join("update"))?, &program_file())?;
+        if crate::system::standing_by() {
+            std::thread::sleep(Duration::from_secs(60));
+            bail!("the new version did not take over");
+        }
+    }
     let out = Command::new(program_file()).arg("version").output().context("could not start it")?;
     ensure!(String::from_utf8_lossy(&out.stdout).trim() == version, "it does not run on this computer: {}", String::from_utf8_lossy(&out.stderr).lines().next().unwrap_or(""));
     note_failure(version); // taken back once it runs
@@ -292,6 +319,23 @@ fn clean_up() {
     });
 }
 
+/// The service runs, so this version is no failure.
+#[cfg(target_os = "linux")]
+pub fn settle() {
+    clean_up();
+}
+
+/// Keeps a version that was checked, for the next start.
+#[cfg(target_os = "linux")]
+pub fn keep(offer: &str, program: &[u8]) -> Result<()> {
+    std::fs::create_dir_all(folder())?;
+    let new = folder().join("program.new");
+    std::fs::write(&new, program)?;
+    std::fs::set_permissions(&new, std::os::unix::fs::PermissionsExt::from_mode(0o755))?;
+    std::fs::rename(&new, program_file())?;
+    Ok(std::fs::write(folder().join("update"), offer)?)
+}
+
 /// Continues as the newest version that was fetched, if that is newer than this one.
 #[cfg(target_os = "linux")]
 pub fn run_newest(args: &[String]) {
@@ -299,7 +343,7 @@ pub fn run_newest(args: &[String]) {
     let Ok(offer) = read_offer(&text, &my_key()) else { return };
     let file = program_file();
     if is_newer(&offer.version, VERSION) && !has_failed(&offer.version) && offer.fits(&file) {
-        if args.first().is_some_and(|a| a == "agent") {
+        if args.first().is_some_and(|a| a == "agent" || a == "service") {
             note_failure(&offer.version);
         }
         let e = std::os::unix::process::CommandExt::exec(Command::new(&file).args(args));

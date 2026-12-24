@@ -34,8 +34,11 @@ def build(target):
     home = Path.home()
     # Keeps this machine's user name and folders out of the published programs.
     maps = {home / ".cargo": "cargo", home / ".rustup": "rustup", ROOT: "src"}
-    flags = "\x1f".join(f"--remap-path-prefix={a}={b}" for a, b in maps.items())
-    env = os.environ | {"CARGO_ENCODED_RUSTFLAGS": flags, "CARGO_TERM_COLOR": "never"}
+    flags = [f"--remap-path-prefix={a}={b}" for a, b in maps.items()]
+    if target == WINDOWS:
+        # These flags replace the ones in .cargo/config.toml, which say the same.
+        flags.append("-Ctarget-feature=+crt-static")
+    env = os.environ | {"CARGO_ENCODED_RUSTFLAGS": "\x1f".join(flags), "CARGO_TERM_COLOR": "never"}
     how = ["build", "-q", "--release", "--target", target] if target == WINDOWS else ["zigbuild", "-q", "--release", "--target", f"{target}.{OLDEST_GLIBC}"]
     r = subprocess.run(["cargo", *how, "--target-dir", str(out)], cwd=ROOT, env=env)
     if r.returncode:
@@ -60,6 +63,29 @@ def notices():
     return "\n\n".join(out).replace("\r\n", "\n").encode()
 
 
+# What the system does after installing or upgrading, before removing for good, and after that. Nothing
+# here may fail the installation, such as inside a container without systemd.
+UNIT = f"{NAME}.service"
+UP = f"""# An earlier version may have been turned on from the page. The service of this package replaces that.
+if grep -qs /usr/local/lib/{NAME}/ /etc/systemd/system/{UNIT}; then
+  rm -f /etc/systemd/system/{UNIT} /var/lib/{NAME}/package
+  rm -rf /usr/local/lib/{NAME}
+fi
+if [ -d /run/systemd/system ]; then
+  systemctl daemon-reload || true
+  systemctl enable {UNIT} >/dev/null 2>&1 || true
+  systemctl restart {UNIT} || true
+else
+  systemctl enable {UNIT} >/dev/null 2>&1 || true
+fi
+"""
+DOWN = f"""systemctl disable --now {UNIT} >/dev/null 2>&1 || true
+"""
+GONE = f"""rm -rf /var/lib/{NAME}
+if [ -d /run/systemd/system ]; then systemctl daemon-reload || true; fi
+"""
+
+
 def linux_files(program, licences):
     """What a Linux package puts where: path, content, mode."""
     text = lambda p: (ROOT / p).read_text("utf-8").replace("\r\n", "\n").encode()
@@ -67,6 +93,7 @@ def linux_files(program, licences):
         (f"usr/bin/{NAME}", program.read_bytes(), 0o755),
         (f"usr/share/applications/{NAME}.desktop", text(f"linux/{NAME}.desktop"), 0o644),
         (f"etc/xdg/autostart/{NAME}-agent.desktop", text(f"linux/{NAME}-agent.desktop"), 0o644),
+        (f"usr/lib/systemd/system/{UNIT}", text(f"linux/{UNIT}"), 0o644),
         (f"usr/share/doc/{NAME}/copyright", licences, 0o644),
     ]
     for size in (16, 24, 32, 48, 64, 128, 256):
@@ -112,7 +139,9 @@ Description: {SUMMARY}
     sums = "".join(f"{hashlib.md5(d).hexdigest()}  {n}\n" for n, d, _ in files)
     # Settings under /etc are the owner's to change, so upgrades must not overwrite them.
     conf = "".join(f"/{n}\n" for n, *_ in files if n.startswith("etc/"))
-    head = archive([("control", control.encode(), 0o644), ("md5sums", sums.encode(), 0o644), ("conffiles", conf.encode(), 0o644)])
+    # An upgrade calls these too, with other words.
+    scripts = {"postinst": f'if [ "$1" = configure ]; then\n{UP}fi\n', "prerm": f'if [ "$1" = remove ]; then\n{DOWN}fi\n', "postrm": f'if [ "$1" = remove ] || [ "$1" = purge ]; then\n{GONE}fi\n'}
+    head = archive([("control", control.encode(), 0o644), ("md5sums", sums.encode(), 0o644), ("conffiles", conf.encode(), 0o644)] + [(n, f"#!/bin/sh\n{s}exit 0\n".encode(), 0o755) for n, s in scripts.items()])
     with open(to, "wb") as o:
         o.write(b"!<arch>\n")
         for name, data in (("debian-binary", b"2.0\n"), ("control.tar.gz", head), ("data.tar.gz", archive(files))):
@@ -137,7 +166,8 @@ optdepend = zenity: choosing files to send
 optdepend = libpulse: sound
 optdepend = libnotify: messages about received files
 """
-    Path(to).write_bytes(archive(files, "", [(".PKGINFO", info.encode(), 0o644)]))
+    install = f"post_install() {{\n{UP}}}\npost_upgrade() {{\n{UP}}}\npre_remove() {{\n{DOWN}}}\npost_remove() {{\n{GONE}}}\n"
+    Path(to).write_bytes(archive(files, "", [(".PKGINFO", info.encode(), 0o644), (".INSTALL", install.encode(), 0o644)]))
 
 
 def rpm(files, to):
@@ -148,7 +178,10 @@ def rpm(files, to):
     stage = ROOT / "target" / "rpm"
     shutil.rmtree(stage, ignore_errors=True)
     q = json.dumps
-    lines = ["[package]", f"name = {q(NAME)}", f"version = {q(VERSION)}", f"description = {q(SUMMARY)}", 'license = "LicenseRef-See-copyright-file"', f"homepage = {q(SITE)}", "[package.metadata.generate-rpm]", f"summary = {q(SUMMARY)}", "assets = ["]
+    # An upgrade removes the version before, with another number.
+    last = lambda s: f'if [ "$1" = 0 ]; then\n{s}fi\nexit 0'
+    lines = ["[package]", f"name = {q(NAME)}", f"version = {q(VERSION)}", f"description = {q(SUMMARY)}", 'license = "LicenseRef-See-copyright-file"', f"homepage = {q(SITE)}", "[package.metadata.generate-rpm]", f"summary = {q(SUMMARY)}",
+             f"post_install_script = {q(UP + 'exit 0')}", f"pre_uninstall_script = {q(last(DOWN))}", f"post_uninstall_script = {q(last(GONE))}", "assets = ["]
     for name, data, mode in files:
         (stage / name).parent.mkdir(parents=True, exist_ok=True)
         (stage / name).write_bytes(data)

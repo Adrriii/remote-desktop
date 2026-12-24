@@ -34,6 +34,59 @@ fn sharing() -> &'static str {
     "ready"
 }
 
+/// Whether its sign-in screen, lock screen and administrator prompts can be opened too. Unknown where
+/// that is not a question of turning it on.
+fn extended() -> &'static str {
+    #[cfg(target_os = "linux")]
+    use crate::system as service;
+    #[cfg(windows)]
+    use crate::service;
+    if service::installed() { "true" } else { "false" }
+}
+
+/// Whether the program that asks belongs to whoever this app runs for. Other people signed in on the
+/// same computer have no business here.
+#[cfg(windows)]
+fn is_same_person(s: &TcpStream) -> bool {
+    use windows::Win32::NetworkManagement::IpHelper::{GetExtendedTcpTable, MIB_TCPROW_OWNER_PID, TCP_TABLE_OWNER_PID_CONNECTIONS};
+    use windows::Win32::System::RemoteDesktop::ProcessIdToSessionId;
+    let (Ok(from), Ok(to)) = (s.peer_addr(), s.local_addr()) else { return false };
+    unsafe {
+        let mut n = 0;
+        GetExtendedTcpTable(None, &mut n, false, 2, TCP_TABLE_OWNER_PID_CONNECTIONS, 0);
+        // More may come in between.
+        let mut b = vec![0u32; n as usize / 4 + 4096];
+        n = b.len() as u32 * 4;
+        if GetExtendedTcpTable(Some(b.as_mut_ptr().cast()), &mut n, false, 2, TCP_TABLE_OWNER_PID_CONNECTIONS, 0) != 0 {
+            return false;
+        }
+        let rows = std::slice::from_raw_parts(b.as_ptr().add(1).cast::<MIB_TCPROW_OWNER_PID>(), b[0] as usize);
+        let port = |p: u32| u16::from_be(p as u16);
+        let Some(r) = rows.iter().find(|r| port(r.dwLocalPort) == from.port() && port(r.dwRemotePort) == to.port()) else { return false };
+        let (mut a, mut b) = (0, 0);
+        ProcessIdToSessionId(r.dwOwningPid, &mut a).is_ok() && ProcessIdToSessionId(std::process::id(), &mut b).is_ok() && a == b
+    }
+}
+
+/// The system's own list of connections says whose program is at the other end.
+#[cfg(target_os = "linux")]
+fn is_same_person(s: &TcpStream) -> bool {
+    let (Ok(from), Ok(to)) = (s.peer_addr(), s.local_addr()) else { return false };
+    let me = rustix::process::geteuid().as_raw();
+    let list = std::fs::read_to_string("/proc/net/tcp").unwrap_or_default();
+    owner_in(&list, from.port(), to.port()).is_some_and(|uid| uid == me)
+}
+
+#[cfg(any(test, target_os = "linux"))]
+fn owner_in(list: &str, from: u16, to: u16) -> Option<u32> {
+    let port = |a: &str| u16::from_str_radix(a.rsplit(':').next()?, 16).ok();
+    list.lines().skip(1).find_map(|l| {
+        let p: Vec<&str> = l.split_whitespace().collect();
+        let theirs = port(p.get(1)?) == Some(from) && port(p.get(2)?) == Some(to) && p[1].starts_with("0100007F:");
+        theirs.then(|| p.get(7)?.parse().ok()).flatten()
+    })
+}
+
 fn devices() -> String {
     let ((mine, all), me) = (account::with_peers(), net::my_id().unwrap_or_default());
     let (mut guests, peers): (Vec<_>, Vec<_>) = all.into_iter().partition(net::Peer::is_guest);
@@ -41,7 +94,7 @@ fn devices() -> String {
     guests.retain(|p| !is_member(&p.id));
     let found = net::discover(Duration::from_millis(300)).unwrap_or_default();
     // Those on another network are reached through `far`.
-    let row = |id: &net::Id, name: &str, paired: bool, on: bool| format!("{{\"id\":\"{}\",\"name\":{},\"paired\":{paired},\"online\":{},\"member\":{}}}", net::hex(id), json(name), on || account::is_on(id), is_member(id));
+    let row = |id: &net::Id, name: &str, paired: bool, on: bool| format!("{{\"id\":\"{}\",\"name\":{},\"paired\":{paired},\"online\":{},\"member\":{},\"wakes\":{}}}", net::hex(id), json(name), on || account::is_on(id), is_member(id), crate::wake::is_known(id));
     let mut rows: Vec<String> = peers.iter().map(|p| row(&p.id, &p.name, true, crate::client::online(p, &found))).collect();
     rows.extend(found.iter().filter(|(id, ..)| !peers.iter().any(|p| p.id == *id)).map(|(id, name, _)| row(id, name, false, true)));
     let guests: Vec<String> = guests.iter().map(|p| format!("{{\"id\":\"{}\",\"name\":{}}}", net::hex(&p.id), json(&p.name))).collect();
@@ -49,8 +102,9 @@ fn devices() -> String {
     let name = mine.as_ref().and_then(|a| Some(a.members.iter().find(|m| m.id == me)?.name.clone())).unwrap_or_else(net::my_name);
     let signed_in = mine.as_ref().map_or("null".into(), |a| format!("{{\"name\":{},\"reached\":{},\"invites\":{}}}", json(&a.name), account::is_reached(), account::invites().map_or("null".into(), |n| n.to_string())));
     format!(
-        "{{\"version\":\"{}\",\"id\":\"{}\",\"account\":{signed_in},\"name\":{},\"sharing\":\"{}\",\"update\":\"{}\",\"adding\":{},\"viewer\":{viewer},\"paired\":[{}],\"devices\":[{}]}}",
+        "{{\"version\":\"{}\",\"extended\":{},\"id\":\"{}\",\"account\":{signed_in},\"name\":{},\"sharing\":\"{}\",\"update\":\"{}\",\"adding\":{},\"viewer\":{viewer},\"paired\":[{}],\"devices\":[{}]}}",
         crate::update::VERSION,
+        extended(),
         net::hex(&me),
         json(&name),
         sharing(),
@@ -154,6 +208,7 @@ fn answer(request: &str, body: &str, open: &dyn Fn(Option<net::Id>, Option<Strin
             }
             done(net::forget_peer(&id.unwrap_or_default(), guest))
         }
+        ("POST", "/wake") if id.is_some() => done(crate::wake::wake(&id.unwrap_or_default())),
         ("POST", "/way") if id.as_ref().is_some_and(account::is_member) => match far::open(&id.unwrap_or_default()) {
             Ok((port, relayed)) => ("200 OK", format!("{{\"port\":{port},\"relayed\":{relayed}}}")),
             Err(e) => done(Err(e)),
@@ -162,6 +217,7 @@ fn answer(request: &str, body: &str, open: &dyn Fn(Option<net::Id>, Option<Strin
             crate::update::soon();
             done(Ok(()))
         }
+        ("POST", "/extend") => done(crate::spawn(&["extend"])),
         ("POST", "/letin") => {
             net::let_in(query(path, "stop").is_none());
             done(Ok(()))
@@ -227,7 +283,12 @@ pub fn run(open: impl Fn(Option<net::Id>, Option<String>) -> Result<()> + Send +
             continue;
         }
         let open = open.clone();
-        std::thread::spawn(move || handle(s, &*open));
+        std::thread::spawn(move || {
+            if !is_same_person(&s) {
+                return Ok(());
+            }
+            handle(s, &*open)
+        });
     }
     Ok(())
 }
@@ -235,6 +296,12 @@ pub fn run(open: impl Fn(Option<net::Id>, Option<String>) -> Result<()> + Send +
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn connections_have_an_owner() {
+        let list = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n   0: 0100007F:BACD 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 1 1\n   1: 0100007F:BACD 0100007F:C001 01 00000000:00000000 00:00000000 00000000  1000        0 2 1\n   2: 0100007F:C001 0100007F:BACD 01 00000000:00000000 00:00000000 00000000  1001        0 3 1\n";
+        assert_eq!((owner_in(list, 0xC001, 0xBACD), owner_in(list, 0xC002, 0xBACD)), (Some(1001), None));
+    }
 
     #[test]
     fn only_our_page_gets_in() {

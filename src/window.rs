@@ -29,6 +29,10 @@ impl Handle {
     pub fn close(self) {
         self.post(WM_APP + 3);
     }
+    /// For what was asked for in the browser, which is in front then.
+    pub fn to_front(self) {
+        unsafe { crate::win::to_front(HWND(self.0 as _)) };
+    }
 }
 
 /// What a panel shows. Changing it from any thread redraws the window.

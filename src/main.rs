@@ -5,23 +5,36 @@ mod account;
 mod agent;
 mod client;
 mod far;
+mod health;
 mod codec;
 mod net;
 mod stream;
 mod ui;
 mod update;
 mod viewer;
+mod wake;
+mod wire;
 
 #[cfg(feature = "dev")]
 mod dev;
 #[cfg(target_os = "linux")]
+mod egl;
+#[cfg(target_os = "linux")]
+mod kms;
+#[cfg(target_os = "linux")]
 mod linux;
+#[cfg(target_os = "linux")]
+mod outputs;
 #[cfg(target_os = "linux")]
 mod panel;
 #[cfg(target_os = "linux")]
 mod pipewire;
 #[cfg(target_os = "linux")]
 mod portal;
+#[cfg(target_os = "linux")]
+mod system;
+#[cfg(target_os = "linux")]
+mod uinput;
 #[cfg(target_os = "linux")]
 mod wayland;
 #[cfg(target_os = "linux")]
@@ -38,7 +51,13 @@ mod host;
 #[cfg(windows)]
 mod install;
 #[cfg(windows)]
+mod pipe;
+#[cfg(windows)]
+mod screen;
+#[cfg(windows)]
 mod selftest;
+#[cfg(windows)]
+mod service;
 #[cfg(windows)]
 mod win;
 #[cfg(windows)]
@@ -75,6 +94,15 @@ fn run(args: &[&str]) -> Result<()> {
         Some("host") => host::run(),
         #[cfg(target_os = "linux")]
         Some("agent") => linux::run(),
+        // Turns on what the service brings, from the page; the service, and what stands in for the app.
+        #[cfg(target_os = "linux")]
+        Some("extend") => system::extend(),
+        #[cfg(target_os = "linux")]
+        Some("set-up") => system::set_up(),
+        #[cfg(target_os = "linux")]
+        Some("service") => system::run(),
+        #[cfg(target_os = "linux")]
+        Some("standby") => system::stand_by(),
         Some("open") => viewer::run(args.get(1).and_then(|s| net::unhex(s)), None),
         Some("at") if args.len() == 2 => viewer::run(None, Some(args[1].into())),
         Some("version") => {
@@ -84,6 +112,22 @@ fn run(args: &[&str]) -> Result<()> {
         Some("send") => send(&strings(&args[1..])),
         #[cfg(windows)]
         Some("apply-update") => install::apply_update(),
+        // Turns on what the service brings, from the page.
+        #[cfg(windows)]
+        Some("extend") => install::extend(),
+        // The service and what it starts, and what sets it up as administrator.
+        #[cfg(windows)]
+        Some("service") => service::run(),
+        #[cfg(windows)]
+        Some("screen") => service::run_screen(),
+        #[cfg(windows)]
+        Some("standby") => host::stand_by(),
+        #[cfg(windows)]
+        Some("set-up") if args.len() == 2 => service::set_up(args[1]).inspect_err(|e| install::leave_reason(e)),
+        #[cfg(windows)]
+        Some("take-away") => service::take_away(),
+        #[cfg(windows)]
+        Some("finish-update") => service::finish_update(),
         #[cfg(windows)]
         Some("uninstall") => install::uninstall(),
         #[cfg(windows)]
@@ -98,6 +142,11 @@ fn run(args: &[&str]) -> Result<()> {
 /// The part that answers the page and other devices. Nothing happens when it runs already.
 fn start_background() -> Result<()> {
     if std::net::TcpStream::connect_timeout(&([127, 0, 0, 1], agent::port()).into(), std::time::Duration::from_millis(300)).is_err() {
+        // The service starts it, or else it could not use the protected screens.
+        #[cfg(windows)]
+        if service::installed() && service::start_app().is_ok() {
+            return Ok(());
+        }
         spawn(&[if cfg!(windows) { "host" } else { "agent" }])?;
     }
     Ok(())
@@ -159,6 +208,8 @@ fn dev_command(name: &str, _args: &[&str]) -> Result<()> {
         #[cfg(windows)]
         "trial-mouse" => return host::trial_mouse(),
         #[cfg(windows)]
+        "measure" => return capture::measure(_args),
+        #[cfg(windows)]
         "trial-install" => return install::trial(),
         #[cfg(windows)]
         "trial-viewer" => return dev::trial_viewer(_args[1]),
@@ -181,7 +232,7 @@ fn main() {
     #[cfg(target_os = "linux")]
     update::run_newest(&args);
     #[cfg(feature = "dev")]
-    if std::env::var("REMOTE_DESKTOP_BROKEN").is_ok_and(|v| v == update::VERSION) && args.first().is_some_and(|a| a == "host" || a == "agent") {
+    if std::env::var("REMOTE_DESKTOP_BROKEN").is_ok_and(|v| v == update::VERSION) && args.first().is_some_and(|a| a == "host" || a == "agent" || a == "service") {
         std::process::exit(1);
     }
     if let Err(e) = run(&args.iter().map(String::as_str).collect::<Vec<_>>()) {

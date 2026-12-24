@@ -3,10 +3,10 @@ use crate::capture::{self, Capture};
 use crate::net::{self, Door, PinDialog, both, to_viewer};
 use crate::stream::{self, Input, Machine, Screen, Session, Source};
 use crate::ui::{Action, Panel};
-use crate::{agent, install, window};
+use crate::{agent, install, screen, service, window};
 use anyhow::{Result, ensure};
 use std::net::{IpAddr, TcpListener};
-use std::sync::atomic::Ordering::Relaxed;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{HANDLE, HGLOBAL, POINT};
@@ -48,12 +48,47 @@ pub fn run() -> Result<()> {
     std::thread::spawn(|| net::answer_discovery().inspect_err(|e| log(&format!("discovery: {e:#}"))));
     std::thread::spawn(|| agent::run(crate::open_viewer).inspect_err(|e| log(&format!("page link: {e:#}"))));
     std::thread::spawn(|| stream::serve(l, Door::new(Box::new(Dialog::default())), Arc::new(Pc { control: true })));
+    if service::installed() {
+        service::settle_in();
+    }
     window::run_tray();
     if let Some(s) = stream::current() {
         s.end();
     }
     log("stopped");
     Ok(())
+}
+
+static STANDING_BY: AtomicBool = AtomicBool::new(false);
+pub fn standing_by() -> bool {
+    STANDING_BY.load(Relaxed)
+}
+
+/// In place of the app while its person is not signed in: the screens and nothing else. There is no
+/// page, and nobody new gets in, as there is nobody to ask.
+pub fn stand_by() -> Result<()> {
+    STANDING_BY.store(true, Relaxed);
+    log("standing by");
+    let mut tries = 0;
+    let l = loop {
+        // The app that answered until now may still be closing.
+        match TcpListener::bind((net::listen_on(), net::host_port())) {
+            Ok(l) => break l,
+            Err(e) if tries > 20 => return Err(e.into()),
+            Err(_) => std::thread::sleep(Duration::from_millis(250)),
+        }
+        tries += 1;
+    };
+    crate::update::keep_current();
+    std::thread::spawn(|| net::answer_discovery().inspect_err(|e| log(&format!("discovery: {e:#}"))));
+    crate::account::keep_in_touch();
+    stream::serve(l, Door::new(Box::new(Dialog::default())), Arc::new(Pc { control: true }))
+}
+
+/// Whether the picture has to come from the helper right now.
+pub fn needs_help() -> bool {
+    // Set to try the helper out on an ordinary desktop.
+    standing_by() || screen::out_of_reach() || cfg!(feature = "dev") && std::env::var_os("REMOTE_DESKTOP_HELP").is_some()
 }
 
 // ---------------------------------------------------------------- PIN window
@@ -94,57 +129,57 @@ pub struct Pc {
 
 impl Machine for Pc {
     fn screens(&self) -> Result<Vec<Screen>> {
+        if needs_help() {
+            if let Ok(s) = screen::screens() {
+                return Ok(s);
+            }
+        }
         capture::screens()
     }
     fn layout(&self) -> Vec<[i32; 4]> {
+        if needs_help() {
+            if let Ok(l) = screen::layout() {
+                return l;
+            }
+        }
         capture::layout()
     }
+    fn takes_files(&self) -> bool {
+        !standing_by()
+    }
+    fn attention(&self) {
+        if let Err(e) = service::attention() {
+            log(&format!("Ctrl+Alt+Del: {e:#}"));
+            if let Some(s) = stream::current() {
+                s.out.urgent(to_viewer::NOTE, "That computer cannot take Ctrl+Alt+Del yet. Click Turn on under \u{201c}This device\u{201d} on its own page, once.".into());
+            }
+        }
+    }
     fn pick_files(&self) {
+        if standing_by() {
+            return;
+        }
         window::pick_files();
     }
     fn open(&self, s: &Screen) -> Result<Box<dyn Source>> {
         unsafe {
             let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
         }
+        if needs_help() {
+            if let Ok(c) = screen::open(s) {
+                return Ok(c);
+            }
+        }
         Ok(Box::new(Capture::open(s)?))
     }
     fn input(&self, i: Input) {
-        if !self.control {
-            return;
-        }
-        match i {
-            Input::Nudge(dx, dy) => {
-                // The PC's own mouse may have moved the pointer, so each movement starts from where
-                // it is. Within a burst the last target counts, as Windows may still be applying it.
-                static LAST: Mutex<Option<(i32, i32, Instant)>> = Mutex::new(None);
-                let mut last = LAST.lock().unwrap();
-                let from = last.filter(|l| l.2.elapsed() < Duration::from_millis(30)).map(|l| (l.0, l.1)).unwrap_or_else(|| {
-                    let mut p = POINT::default();
-                    let _ = unsafe { GetCursorPos(&mut p) };
-                    (p.x, p.y)
-                });
-                let to = onto_a_screen(from.0 + dx, from.1 + dy, &capture::layout());
-                *last = Some((to.0, to.1, Instant::now()));
-                self.input(Input::Move(to.0, to.1));
-            }
-            Input::Move(x, y) => {
-                let (vx, vy, vw, vh) = unsafe { (GetSystemMetrics(SM_XVIRTUALSCREEN), GetSystemMetrics(SM_YVIRTUALSCREEN), GetSystemMetrics(SM_CXVIRTUALSCREEN), GetSystemMetrics(SM_CYVIRTUALSCREEN)) };
-                mouse(normalize(x, vx, vw), normalize(y, vy, vh), 0, MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK);
-            }
-            Input::Button(b, down) => button(b, down),
-            Input::Wheel(x, y) => {
-                if x != 0 {
-                    mouse(0, 0, x, MOUSEEVENTF_HWHEEL);
-                }
-                if y != 0 {
-                    mouse(0, 0, y, MOUSEEVENTF_WHEEL);
-                }
-            }
-            Input::Key(k, down) => key(k, down),
+        // The helper also reaches the windows of programs that run as administrator.
+        if self.control && !screen::input(i) {
+            do_input(i);
         }
     }
     fn set_clipboard(&self, text: &str) {
-        if self.control {
+        if self.control && !standing_by() {
             *LAST_CLIP.lock().unwrap() = Some(text.into());
             if let Err(e) = set_clipboard(text) {
                 log(&format!("clipboard: {e:#}"));
@@ -152,7 +187,7 @@ impl Machine for Pc {
         }
     }
     fn watch_clipboard(&self, s: &Session) {
-        if self.control {
+        if self.control && !standing_by() {
             clipboard_watch(s);
         }
     }
@@ -161,6 +196,10 @@ impl Machine for Pc {
         unsafe {
             SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED);
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        }
+        // The sound of the sign-in screen is in another session.
+        while s.live() && standing_by() {
+            std::thread::sleep(Duration::from_millis(200));
         }
         while s.live() {
             if s.audio.load(Relaxed) {
@@ -177,9 +216,13 @@ impl Machine for Pc {
     }
     fn connected(&self, name: Option<&str>) {
         if name.is_some() && self.control {
-            wake_screens();
+            if !screen::wake() {
+                wake_screens();
+            }
         }
-        window::connected(name);
+        if !standing_by() {
+            window::connected(name);
+        }
     }
     fn received(&self, file: &std::path::Path) {
         log(&format!("received {}", file.display()));
@@ -187,8 +230,42 @@ impl Machine for Pc {
     }
 }
 
+/// Presses, moves and turns as asked, on the desktop that this thread belongs to.
+pub fn do_input(i: Input) {
+    match i {
+        Input::Nudge(dx, dy) => {
+            // The PC's own mouse may have moved the pointer, so each movement starts from where
+            // it is. Within a burst the last target counts, as Windows may still be applying it.
+            static LAST: Mutex<Option<(i32, i32, Instant)>> = Mutex::new(None);
+            let mut last = LAST.lock().unwrap();
+            let from = last.filter(|l| l.2.elapsed() < Duration::from_millis(30)).map(|l| (l.0, l.1)).unwrap_or_else(|| {
+                let mut p = POINT::default();
+                let _ = unsafe { GetCursorPos(&mut p) };
+                (p.x, p.y)
+            });
+            let to = onto_a_screen(from.0 + dx, from.1 + dy, &capture::layout());
+            *last = Some((to.0, to.1, Instant::now()));
+            do_input(Input::Move(to.0, to.1));
+        }
+        Input::Move(x, y) => {
+            let (vx, vy, vw, vh) = unsafe { (GetSystemMetrics(SM_XVIRTUALSCREEN), GetSystemMetrics(SM_YVIRTUALSCREEN), GetSystemMetrics(SM_CXVIRTUALSCREEN), GetSystemMetrics(SM_CYVIRTUALSCREEN)) };
+            mouse(normalize(x, vx, vw), normalize(y, vy, vh), 0, MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK);
+        }
+        Input::Button(b, down) => button(b, down),
+        Input::Wheel(x, y) => {
+            if x != 0 {
+                mouse(0, 0, x, MOUSEEVENTF_HWHEEL);
+            }
+            if y != 0 {
+                mouse(0, 0, y, MOUSEEVENTF_WHEEL);
+            }
+        }
+        Input::Key(k, down) => key(k, down),
+    }
+}
+
 /// Screens that were switched off to save power show nothing to send. Any movement wakes them.
-fn wake_screens() {
+pub fn wake_screens() {
     for dx in [1, -1] {
         let i = INPUT { r#type: INPUT_MOUSE, Anonymous: INPUT_0 { mi: MOUSEINPUT { dx, dwFlags: MOUSEEVENTF_MOVE, ..Default::default() } } };
         unsafe { SendInput(&[i], size_of::<INPUT>() as i32) };

@@ -150,6 +150,13 @@ impl Capture {
             let (mut device, mut ctx) = (None, None);
             D3D11CreateDevice(&adapter, D3D_DRIVER_TYPE_UNKNOWN, HMODULE::default(), D3D11_CREATE_DEVICE_BGRA_SUPPORT, None, D3D11_SDK_VERSION, Some(&mut device), None, Some(&mut ctx))?;
             let (device, ctx) = (device.context("no device")?, ctx.context("no context")?);
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| {
+                go_first(windows::Win32::System::Threading::GetCurrentProcess());
+            });
+            if let Ok(d) = device.cast::<windows::Win32::Graphics::Dxgi::IDXGIDevice>() {
+                let _ = d.SetGPUThreadPriority(7);
+            }
             let dup = output.DuplicateOutput(&device).context("Windows refused to capture this screen")?;
             let t = match dup.GetDesc().Rotation {
                 DXGI_MODE_ROTATION_ROTATE90 => Turn::Quarter,
@@ -295,6 +302,103 @@ impl Capture {
             Ok(())
         }
     }
+}
+
+#[link(name = "gdi32")]
+unsafe extern "system" {
+    fn D3DKMTSetProcessSchedulingPriorityClass(process: windows::Win32::Foundation::HANDLE, class: i32) -> i32;
+}
+
+/// Lets a program's work on the graphics card and the processor go before that of others. It is little,
+/// but would otherwise wait for a game or a video on another screen to finish each of its pictures.
+/// What Windows grants depends on who asks.
+pub fn go_first(process: windows::Win32::Foundation::HANDLE) -> (bool, bool) {
+    use windows::Win32::System::Threading::{ABOVE_NORMAL_PRIORITY_CLASS, SetPriorityClass};
+    const HIGH: i32 = 4;
+    unsafe { (SetPriorityClass(process, ABOVE_NORMAL_PRIORITY_CLASS).is_ok(), D3DKMTSetProcessSchedulingPriorityClass(process, HIGH) >= 0) }
+}
+
+/// How long fetching and packing a picture takes, alone and next to a busy program, for a few seconds.
+#[cfg(feature = "dev")]
+pub fn measure(args: &[&str]) -> Result<()> {
+    use std::time::{Duration, Instant};
+    use windows::Win32::Graphics::Dxgi::IDXGIDevice;
+    let (_, adapter, _) = outputs()?.into_iter().next().context("no screen")?;
+    let (mut device, mut ctx) = (None, None);
+    let texture = |d: &ID3D11Device, w: u32, h: u32, staging: bool| -> Result<ID3D11Texture2D> {
+        let mut t = None;
+        let (usage, cpu) = if staging { (D3D11_USAGE_STAGING, D3D11_CPU_ACCESS_READ.0 as u32) } else { (D3D11_USAGE_DEFAULT, 0) };
+        let desc = D3D11_TEXTURE2D_DESC { Width: w, Height: h, MipLevels: 1, ArraySize: 1, Format: DXGI_FORMAT_B8G8R8A8_UNORM, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Usage: usage, CPUAccessFlags: cpu, ..Default::default() };
+        unsafe { d.CreateTexture2D(&desc, None, Some(&mut t))? };
+        t.context("no texture")
+    };
+    unsafe {
+        D3D11CreateDevice(&adapter, D3D_DRIVER_TYPE_UNKNOWN, HMODULE::default(), D3D11_CREATE_DEVICE_BGRA_SUPPORT, None, D3D11_SDK_VERSION, Some(&mut device), None, Some(&mut ctx))?;
+        let (device, ctx) = (device.context("no device")?, ctx.context("no context")?);
+        if args.get(1) == Some(&"load") {
+            // Like a game: always a few pictures ahead of the card, and busy on every core.
+            let end = Instant::now() + Duration::from_millis(2300);
+            for _ in 0..if args.contains(&"card") { 0 } else { std::thread::available_parallelism()?.get() } {
+                std::thread::spawn(|| loop {
+                    std::hint::spin_loop()
+                });
+            }
+            let (a, b, small, read) = (texture(&device, 4096, 4096, false)?, texture(&device, 4096, 4096, false)?, texture(&device, 64, 64, false)?, [(); 3].map(|_| texture(&device, 64, 64, true)));
+            let read = read.into_iter().collect::<Result<Vec<_>>>()?;
+            let mut n = 0;
+            while Instant::now() < end {
+                for _ in 0..12 {
+                    ctx.CopyResource(&a, &b);
+                    ctx.Flush();
+                }
+                ctx.CopyResource(&read[n % 3], &small);
+                ctx.Flush();
+                n += 1;
+                if n >= 3 {
+                    let mut m = D3D11_MAPPED_SUBRESOURCE::default();
+                    ctx.Map(&read[n % 3], 0, D3D11_MAP_READ, 0, Some(&mut m))?;
+                    ctx.Unmap(&read[n % 3], 0);
+                }
+            }
+            println!("      (the load drew {n} pictures)");
+            std::process::exit(0);
+        }
+        let (from, to) = (texture(&device, 1920, 1200, false)?, texture(&device, 1920, 1200, true)?);
+        let mut f = Frame::new(1920, 1200);
+        for (i, p) in f.px.iter_mut().enumerate() {
+            *p = if i / 1920 % 20 < 12 && i % 9 < 4 { 0x202020 } else { 0xf4f4f4 };
+        }
+        for (what, load, first) in [("alone", false, false), ("busy, as it is now", true, false), ("busy, going first", true, true)] {
+            if first {
+                let r = go_first(windows::Win32::System::Threading::GetCurrentProcess());
+                println!("allowed: processor {}, graphics card {}, its own queue {:?}", r.0, r.1, device.cast::<IDXGIDevice>()?.SetGPUThreadPriority(7).is_ok());
+            }
+            let other = if load { Some(std::process::Command::new(std::env::current_exe()?).args(["measure", "load"]).args(&args[1..]).spawn()?) } else { None };
+            std::thread::sleep(Duration::from_millis(600));
+            let (mut fetch, mut pack) = (vec![], vec![]);
+            let end = Instant::now() + Duration::from_millis(1400);
+            while Instant::now() < end {
+                let t = Instant::now();
+                ctx.CopyResource(&to, &from);
+                let mut m = D3D11_MAPPED_SUBRESOURCE::default();
+                ctx.Map(&to, 0, D3D11_MAP_READ, 0, Some(&mut m))?;
+                ctx.Unmap(&to, 0);
+                fetch.push(t.elapsed().as_secs_f64() * 1e3);
+                let t = Instant::now();
+                crate::stream::pack_all(&f);
+                pack.push(t.elapsed().as_secs_f64() * 1e3);
+                std::thread::sleep(Duration::from_millis(8));
+            }
+            for (n, v) in [("fetch", &mut fetch), ("pack", &mut pack)] {
+                v.sort_by(f64::total_cmp);
+                println!("{what:>20}: {n:5} middle {:5.1} ms, slow {:5.1} ms, worst {:5.1} ms ({})", v[v.len() / 2], v[v.len() * 95 / 100], v[v.len() - 1], v.len());
+            }
+            if let Some(mut o) = other {
+                o.wait()?;
+            }
+        }
+    }
+    Ok(())
 }
 
 fn shape(buf: &[u8], si: &DXGI_OUTDUPL_POINTER_SHAPE_INFO) -> Shape {

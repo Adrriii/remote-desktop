@@ -466,6 +466,7 @@ fn touch(state: &str, mark: u64, hold: Duration) -> Result<u64> {
     for (id, place) in places.iter().filter(|p| p.0 != me) {
         if let Some(p) = net::devices().into_iter().find(|p| p.id == *id) {
             let _ = crate::client::learn(&p, place.split(','));
+            crate::wake::learn(id, place.split(','));
         }
     }
     for l in r.text.lines().filter_map(|l| l.strip_prefix("message ")) {
@@ -502,7 +503,7 @@ pub fn keep_in_touch() {
                 (mark, failed, state) = (0, 0, Default::default());
                 continue;
             };
-            let place = net::my_addresses().join(",");
+            let place = crate::wake::my_places();
             let about = format!("{} {place}", a.token);
             if state.0 != about {
                 let sealed = net::my_id().and_then(|me| seal(&a.key("state"), &format!("state {}", net::hex(&me)), place.as_bytes()));

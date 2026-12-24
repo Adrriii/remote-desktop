@@ -55,6 +55,7 @@ pub mod to_host {
     pub const SCREEN: u8 = 40; // index u8, 255 for all of them
     pub const AUDIO: u8 = 41; // on u8
     pub const NUDGE: u8 = 43; // dx i16, dy i16 in screen pixels, from wherever the pointer is
+    pub const ATTENTION: u8 = 44; // Ctrl+Alt+Del
     pub const PICK: u8 = 42; // ask on the other computer which files to send
 }
 /// Both ways.
@@ -65,6 +66,8 @@ pub mod both {
     pub const FILE_DATA: u8 = 67;
     pub const FILE_END: u8 = 68;
     pub const VERSION: u8 = 69; // of the program, so that the older one updates; answered by the viewer
+    pub const ECHO: u8 = 70; // anything short, sent back as it is, to time the way there and back
+    pub const HEALTH: u8 = 71; // a line about how the connection runs, from the viewer
 }
 
 // ---------------------------------------------------------------- saved identity and pairings
@@ -97,7 +100,8 @@ pub fn log(text: &str) {
     }
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
         let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
-        let _ = writeln!(f, "{t} {text}");
+        // In one piece, as others may write at the same time.
+        let _ = f.write_all(format!("{t} {text}\n").as_bytes());
     }
 }
 
@@ -298,15 +302,19 @@ pub fn clean_name(b: &[u8]) -> String {
 
 // ---------------------------------------------------------------- encrypted channel
 
+/// Reading and writing share the connection. Windows would copy it by opening the program's own process,
+/// which is closed to the person's programs, and so to itself.
+pub type Link = Arc<TcpStream>;
+
 pub struct Tx {
-    s: TcpStream,
+    s: Link,
     crypto: Arc<StatelessTransportState>,
     nonce: u64,
     buf: Vec<u8>,
 }
 
 pub struct Rx {
-    s: TcpStream,
+    s: Link,
     crypto: Arc<StatelessTransportState>,
     nonce: u64,
     plain: Vec<u8>,
@@ -326,7 +334,7 @@ impl Tx {
         for c in body[first..].chunks(RECORD) {
             self.record(c)?;
         }
-        self.s.write_all(&self.buf)?;
+        (&*self.s).write_all(&self.buf)?;
         Ok(())
     }
     fn record(&mut self, plain: &[u8]) -> Result<()> {
@@ -353,7 +361,7 @@ impl Rx {
         let mut done = 0;
         while done < out.len() {
             if self.at == self.plain.len() {
-                let c = read_block(&mut self.s)?;
+                let c = read_block(&self.s)?;
                 ensure!(c.len() >= 16, "short record");
                 self.plain.resize(c.len(), 0);
                 let n = self.crypto.read_message(self.nonce, &c, &mut self.plain)?;
@@ -370,13 +378,13 @@ impl Rx {
     }
 }
 
-fn write_block(s: &mut TcpStream, b: &[u8]) -> Result<()> {
+fn write_block(mut s: &TcpStream, b: &[u8]) -> Result<()> {
     let mut m = (b.len() as u16).to_le_bytes().to_vec();
     m.extend_from_slice(b);
     Ok(s.write_all(&m)?)
 }
 
-fn read_block(s: &mut TcpStream) -> Result<Vec<u8>> {
+fn read_block(mut s: &TcpStream) -> Result<Vec<u8>> {
     let mut n = [0; 2];
     s.read_exact(&mut n)?;
     let mut b = vec![0; u16::from_le_bytes(n) as usize];
@@ -384,7 +392,7 @@ fn read_block(s: &mut TcpStream) -> Result<Vec<u8>> {
     Ok(b)
 }
 
-fn read_byte(s: &mut TcpStream) -> Result<u8> {
+fn read_byte(mut s: &TcpStream) -> Result<u8> {
     let mut b = [0];
     s.read_exact(&mut b)?;
     Ok(b[0])
@@ -394,12 +402,12 @@ fn prologue(mode: u8, id: &Id) -> Vec<u8> {
     [&MAGIC[..], &[mode], id].concat()
 }
 
-fn channel(s: TcpStream, c: StatelessTransportState) -> Result<(Tx, Rx)> {
+fn channel(s: &Link, c: StatelessTransportState) -> (Tx, Rx) {
     let crypto = Arc::new(c);
-    Ok((Tx { s: s.try_clone()?, crypto: crypto.clone(), nonce: 0, buf: Vec::new() }, Rx { s, crypto, nonce: 0, plain: Vec::new(), at: 0 }))
+    (Tx { s: s.clone(), crypto: crypto.clone(), nonce: 0, buf: Vec::new() }, Rx { s: s.clone(), crypto, nonce: 0, plain: Vec::new(), at: 0 })
 }
 
-fn noise(s: &mut TcpStream, start: bool, key: &Key, prologue: &[u8]) -> Result<StatelessTransportState> {
+fn noise(s: &TcpStream, start: bool, key: &Key, prologue: &[u8]) -> Result<StatelessTransportState> {
     let b = Builder::new(NOISE.parse()?).psk(0, key)?.prologue(prologue)?;
     let mut h = if start { b.build_initiator()? } else { b.build_responder()? };
     let (mut buf, mut sink) = ([0; 256], [0; 256]);
@@ -420,54 +428,54 @@ pub const VIEW: u8 = b'V';
 pub const FILES: u8 = b'F';
 const PAIR: u8 = b'P';
 
-fn dial(addr: SocketAddr) -> Result<TcpStream> {
+fn dial(addr: SocketAddr) -> Result<Link> {
     let s = TcpStream::connect_timeout(&addr, Duration::from_millis(1500))?;
     s.set_nodelay(true)?;
     s.set_read_timeout(Some(Duration::from_secs(4)))?;
     s.set_write_timeout(Some(Duration::from_secs(4)))?;
-    Ok(s)
+    Ok(Arc::new(s))
 }
 
 pub enum Dialed {
-    Up(Tx, Rx, TcpStream),
+    Up(Tx, Rx, Link),
     /// The host answered but does not know this machine.
     NotPaired,
 }
 
 pub fn connect(addr: SocketAddr, mode: u8, key: &Key) -> Result<Dialed> {
-    let mut s = dial(addr)?;
+    let s = dial(addr)?;
     let hello = prologue(mode, &my_id()?);
-    s.write_all(&hello)?;
-    if read_byte(&mut s)? != 1 {
+    (&*s).write_all(&hello)?;
+    if read_byte(&s)? != 1 {
         return Ok(Dialed::NotPaired);
     }
-    let c = noise(&mut s, true, key, &hello)?;
-    let (tx, rx) = channel(s.try_clone()?, c)?;
+    let c = noise(&s, true, key, &hello)?;
+    let (tx, rx) = channel(&s, c);
     Ok(Dialed::Up(tx, rx, s))
 }
 
 /// Asks the host to show a PIN. The returned stream waits for `finish_pairing`; nothing is returned
 /// when nobody is letting new devices in there.
-pub fn ask_pairing(addr: SocketAddr) -> Result<Option<(TcpStream, String)>> {
-    let mut s = dial(addr)?;
-    s.write_all(&prologue(PAIR, &my_id()?))?;
-    write_block(&mut s, my_name().as_bytes())?;
-    if read_byte(&mut s)? != 1 {
+pub fn ask_pairing(addr: SocketAddr) -> Result<Option<(Link, String)>> {
+    let s = dial(addr)?;
+    (&*s).write_all(&prologue(PAIR, &my_id()?))?;
+    write_block(&s, my_name().as_bytes())?;
+    if read_byte(&s)? != 1 {
         return Ok(None);
     }
-    let name = clean_name(&read_block(&mut s)?);
+    let name = clean_name(&read_block(&s)?);
     Ok(Some((s, name)))
 }
 
-pub fn finish_pairing(mut s: TcpStream, pin: &str) -> Result<Peer> {
+pub fn finish_pairing(s: Link, pin: &str) -> Result<Peer> {
     let addr = s.peer_addr()?;
     let id = my_id()?;
     let (state, msg) = Spake2::<Ed25519Group>::start_a(&Password::new(pin), &Identity::new(&id), &Identity::new(b"host"));
-    write_block(&mut s, &msg)?;
-    let key = state.finish(&read_block(&mut s)?).map_err(|e| anyhow!("{e}"))?;
+    write_block(&s, &msg)?;
+    let key = state.finish(&read_block(&s)?).map_err(|e| anyhow!("{e}"))?;
     let key: Key = key.try_into().map_err(|_| anyhow!("bad key length"))?;
-    let c = noise(&mut s, true, &key, &prologue(PAIR, &id)).map_err(|_| anyhow!("wrong PIN"))?;
-    let (mut tx, mut rx) = channel(s.try_clone()?, c)?;
+    let c = noise(&s, true, &key, &prologue(PAIR, &id)).map_err(|_| anyhow!("wrong PIN"))?;
+    let (mut tx, mut rx) = channel(&s, c);
     let (_, m) = rx.recv()?;
     ensure!(m.len() >= 48, "bad pairing answer");
     let peer = Peer { id: m[..16].try_into()?, key: m[16..48].try_into()?, addr: addr.to_string(), name: clean_name(&m[48..]) };
@@ -575,7 +583,9 @@ impl Door {
     }
 
     /// Handles a new connection up to the point where it is trusted.
-    pub fn admit(&self, mut s: TcpStream) -> Result<Option<(u8, Peer, Tx, Rx, TcpStream)>> {
+    pub fn admit(&self, s: TcpStream) -> Result<Option<(u8, Peer, Tx, Rx, Link)>> {
+        let link = Arc::new(s);
+        let mut s = &*link;
         s.set_nodelay(true)?;
         s.set_read_timeout(Some(Duration::from_secs(4)))?;
         s.set_write_timeout(Some(Duration::from_secs(4)))?;
@@ -594,12 +604,12 @@ impl Door {
                     return Ok(None);
                 };
                 s.write_all(&[1])?;
-                let c = noise(&mut s, false, &peer.key, &hello)?;
-                let (tx, rx) = channel(s.try_clone()?, c)?;
-                Ok(Some((mode, peer, tx, rx, s)))
+                let c = noise(s, false, &peer.key, &hello)?;
+                let (tx, rx) = channel(&link, c);
+                Ok(Some((mode, peer, tx, rx, link)))
             }
             PAIR => {
-                let r = self.pair(&mut s, id);
+                let r = self.pair(&link, id);
                 if let Err(e) = &r {
                     let _ = s.write_all(&[0]);
                     bail!("pairing: {e}");
@@ -610,7 +620,8 @@ impl Door {
         }
     }
 
-    fn pair(&self, s: &mut TcpStream, id: Id) -> Result<()> {
+    fn pair(&self, link: &Link, id: Id) -> Result<()> {
+        let mut s = &**link;
         let name = clean_name(&read_block(s)?);
         let from = s.peer_addr()?.ip();
         let known = self.pending.lock().unwrap().as_ref().is_some_and(|p| p.id == id && p.until > Instant::now());
@@ -664,7 +675,7 @@ impl Door {
         if c.is_err() && self.pending.lock().unwrap().is_none() {
             self.dialog.hide();
         }
-        let (mut tx, mut rx) = channel(s.try_clone()?, c.map_err(|_| anyhow!("wrong PIN"))?)?;
+        let (mut tx, mut rx) = channel(link, c.map_err(|_| anyhow!("wrong PIN"))?);
         let new: Key = rand::random();
         tx.send(both::PING, &[&my_id()?[..], &new, my_name().as_bytes()].concat())?;
         rx.recv()?;
@@ -688,6 +699,7 @@ struct Queues {
 /// Messages waiting to be sent. Small urgent ones overtake the picture, which overtakes files.
 #[derive(Default)]
 pub struct Outbox {
+    pub health: crate::health::Health,
     q: Mutex<Queues>,
     cv: Condvar,
 }
@@ -742,7 +754,9 @@ impl Outbox {
                 }
             };
             self.cv.notify_all();
+            let began = Instant::now();
             tx.send(m.0, &m.1)?;
+            self.health.took("send", began.elapsed());
         }
     }
 }

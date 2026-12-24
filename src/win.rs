@@ -102,7 +102,7 @@ pub fn raise(name: &str) {
 }
 
 /// The click was in the browser, so Windows would rather leave this window behind it.
-unsafe fn to_front(h: HWND) {
+pub unsafe fn to_front(h: HWND) {
     unsafe {
         // Having had input is what counts; this moves nothing.
         let i = INPUT { r#type: INPUT_MOUSE, ..Default::default() };

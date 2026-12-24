@@ -4,11 +4,12 @@ use crate::net::{self, Door, PinDialog, both, log, to_viewer};
 use crate::pipewire::{Stream, Watch};
 use crate::stream::{self, Input, Machine, Screen, Session, Source};
 use crate::ui::{Action, Panel};
-use crate::{agent, panel, portal, wayland, x, x11, xhost};
+use crate::{agent, panel, portal, system, wayland, x, x11, xhost};
 use anyhow::{Context, Result, bail};
 use std::collections::HashSet;
 use std::io::Read;
 use std::net::{IpAddr, TcpListener};
+use std::os::fd::AsFd;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
@@ -37,24 +38,40 @@ pub fn raise(name: &str) {
 
 /// Whether other devices can open this computer: see `agent::sharing`.
 pub fn standing() -> &'static str {
-    if on_x11() { "ready" } else { portal::standing() }
+    if on_x11() || system::installed() { "ready" } else { portal::standing() }
 }
 
 /// The app in the background: the page's link to this computer, and the door for other devices.
 pub fn run() -> Result<()> {
     std::fs::create_dir_all(net::data_dir())?;
     std::thread::spawn(|| {
-        let machine: Arc<dyn Machine> = if on_x11() {
+        system::attach();
+        let desktop: Option<Arc<dyn Machine>> = if on_x11() {
             match xhost::Pc::new() {
-                Ok(p) => Arc::new(p),
-                Err(e) => return log(&format!("this desktop cannot be opened from other devices: {e:#}")),
+                Ok(p) => Some(Arc::new(p)),
+                Err(e) => {
+                    log(&format!("this desktop cannot be opened by itself: {e:#}"));
+                    None
+                }
             }
-        } else if portal::possible() {
-            Arc::new(Pc::default())
         } else {
-            return log("this desktop cannot be opened from other devices");
+            end_with_the_desktop();
+            if portal::possible() { Some(Arc::new(Pc::default())) } else { None }
         };
-        match TcpListener::bind((net::listen_on(), net::host_port())) {
+        // The service may still come, when it is turned on from the page.
+        while desktop.is_none() && !system::installed() {
+            std::thread::sleep(Duration::from_secs(1));
+        }
+        let machine = Arc::new(system::Seat::new(desktop));
+        let mut l = TcpListener::bind((net::listen_on(), net::host_port()));
+        // What stood in for the app may still be closing.
+        for _ in 0..12 {
+            if l.is_err() {
+                std::thread::sleep(Duration::from_millis(250));
+                l = TcpListener::bind((net::listen_on(), net::host_port()));
+            }
+        }
+        match l {
             Ok(l) => {
                 log("started");
                 std::thread::spawn(|| net::answer_discovery().inspect_err(|e| log(&format!("discovery: {e:#}"))));
@@ -65,6 +82,30 @@ pub fn run() -> Result<()> {
     });
     crate::update::keep_current();
     agent::run(crate::open_viewer)
+}
+
+/// When the person signs out of a Wayland desktop, this goes too: the next session starts its own.
+fn end_with_the_desktop() {
+    let Ok(c) = wayland_client::Connection::connect_to_env() else { return };
+    std::thread::spawn(move || {
+        let _ = c.display().get_registry(&c.new_event_queue::<Nothing>().handle(), ());
+        loop {
+            let _ = c.flush();
+            let mut p = [rustix::event::PollFd::from_borrowed_fd(c.as_fd(), rustix::event::PollFlags::IN)];
+            if rustix::event::poll(&mut p, None).is_err() {
+                continue;
+            }
+            let gone = p[0].revents().intersects(rustix::event::PollFlags::HUP | rustix::event::PollFlags::ERR);
+            if gone || c.prepare_read().is_some_and(|r| r.read().is_err()) {
+                log("the session is over");
+                std::process::exit(0);
+            }
+        }
+    });
+}
+struct Nothing;
+impl wayland_client::Dispatch<wayland_client::protocol::wl_registry::WlRegistry, ()> for Nothing {
+    fn event(_: &mut Self, _: &wayland_client::protocol::wl_registry::WlRegistry, _: wayland_client::protocol::wl_registry::Event, _: &(), _: &wayland_client::Connection, _: &wayland_client::QueueHandle<Self>) {}
 }
 
 /// Asks the person once whether other devices may control this computer.
@@ -167,7 +208,7 @@ pub struct Pc {
 
 /// Where each screen starts when all are laid out in pixels: exact when all have the same scale, else
 /// each one next to those it is right of or below.
-fn arrange(all: &[((i32, i32), (i32, i32), (usize, usize))]) -> Vec<(i32, i32)> {
+pub fn arrange(all: &[((i32, i32), (i32, i32), (usize, usize))]) -> Vec<(i32, i32)> {
     let scale = |s: &((i32, i32), (i32, i32), (usize, usize))| s.2.0 as f64 / s.1.0.max(1) as f64;
     let first = all.first().map(scale).unwrap_or(1.0);
     if all.iter().all(|s| (scale(s) - first).abs() < 0.01) {

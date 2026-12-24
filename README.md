@@ -19,6 +19,9 @@ the other, and type the PIN it shows. From then on both can open each other.
 - **Free mouse**: the pointer crosses from the screen you see to the other computer's other monitors. Its
   own mouse and keyboard keep working at the same time. In a window, push on past the edge to get out; in
   full screen, rest at the top edge. It can be switched off in the options.
+- Works from the moment the computer has started, before anybody signs in: the sign-in screen, the lock
+  screen, administrator prompts, and Ctrl+Alt+Del on Windows.
+- Wakes a sleeping computer when you open it, if its hardware allows that.
 - Clipboard text both ways, files both ways, and sound.
 - Nothing stays on top of either screen. In full screen, rest the pointer at the top edge for the tabs.
 - Reconnects by itself, and keeps both computers awake while connected.
@@ -40,11 +43,16 @@ the other, and type the PIN it shows. From then on both can open each other.
 | --- | --- | --- |
 | Windows 10 or 11, 64-bit | yes | yes |
 | Linux on X11, 64-bit | yes | yes |
-| Linux on Wayland, 64-bit | yes | with GNOME or KDE Plasma |
+| Linux on Wayland, 64-bit | yes | yes |
 
 Nobody has to know which of the two a Linux desktop uses; the program finds out. Tested on Windows 10, on
-GNOME 46, Xfce and Openbox with X11, and on GNOME 46 and Sway with Wayland. Being opened on KDE Plasma with
-Wayland uses the same interface as on GNOME but has not been tried yet.
+GNOME 46, Xfce and Openbox with X11, and on GNOME 46 and Sway with Wayland. On Wayland the picture comes
+straight from the graphics card, so nobody has to allow it on the screen. That does not depend on the desktop,
+but being opened has only been tried on GNOME. Where a card's picture cannot be read, GNOME and KDE Plasma ask on
+the screen instead, once.
+
+Waking needs a computer that listens for it while it sleeps ("wake on LAN", mostly those with a network cable),
+and another computer of yours that is on in the same network.
 
 Computers in the same account reach each other from any network, with nothing to set up on the router. The
 connection is direct wherever the networks allow it. Some company, hotel and mobile networks do not; it then
@@ -54,12 +62,8 @@ address").
 
 ## What it cannot do yet
 
-- Show a computer before somebody has signed in, its lock screen or administrator prompts, or send
-  Ctrl+Alt+Del.
-- Wake a computer that sleeps.
-- On Wayland, somebody has to allow it on that computer's own screen, once. In GNOME, turn on "Allow Remote
-  Interaction", choose the screens, then Share. While it is open, GNOME shows its own small sharing icon.
-  X11 has neither.
+- Open a computer whose disk asks for a password before the system starts.
+- More than one person's devices on the same computer: it belongs to whoever installed it.
 - Two devices watching one computer at once, folders, and pictures on the clipboard.
 
 ## How it is protected
@@ -83,6 +87,12 @@ address").
 - That pairing uses a PIN that works once (SPAKE2, so listening in does not help to guess it). Afterwards both
   computers can open each other, with full control, until they are removed on the page.
 - Nobody else gets an answer: outside of that, only the local network and Tailscale addresses do.
+- Sign-in screens and administrator prompts are out of reach for ordinary programs, so a small service shows
+  and controls them. It is part of the system, needs an administrator once, and answers only the program of
+  the person who installed it. Whoever can open the computer can answer its administrator prompts.
+- To explain a hang afterwards, a computer that was opened keeps notes in `health.txt` next to its settings: when
+  a connection started and ended, how long each step took, and how busy both computers were. Nothing of what is
+  shown, typed or running, and it stays on these two computers.
 - The web page talks to the program through `127.0.0.1`, which answers that page only.
 - Updates come from the site and are installed only with a valid signature, and only when they are newer.
   A version that does not start is undone.
