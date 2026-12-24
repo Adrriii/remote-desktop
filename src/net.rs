@@ -240,6 +240,31 @@ pub fn rename_peer(id: &Id, name: &str) -> Result<()> {
     write_private(&data_dir().join("peers"), &all.iter().map(line).collect::<String>())
 }
 
+/// The account's other devices: each can open this one and be opened from it. `before` are those of the
+/// list until now; whoever is not on it any more is forgotten.
+pub fn set_members(now: &[(Id, Key, String)], before: &[Id]) -> Result<()> {
+    let _one = CHANGING.lock().unwrap();
+    let mut all = read_peers()?;
+    all.retain(|p| !before.contains(&p.id) || now.iter().any(|n| n.0 == p.id));
+    for (id, key, name) in now {
+        for addr in ["-", ""] {
+            match all.iter_mut().find(|p| p.id == *id && p.is_guest() == (addr == "-")) {
+                Some(p) => (p.key, p.name) = (*key, name.clone()),
+                None => all.push(Peer { id: *id, key: *key, addr: addr.into(), name: name.clone() }),
+            }
+        }
+    }
+    write_private(&data_dir().join("peers"), &all.iter().map(line).collect::<String>())
+}
+
+/// Where a computer can be reached. Unlike `save_peer` this does not make it the one opened last.
+pub fn set_addresses(id: &Id, addr: &str) -> Result<()> {
+    let _one = CHANGING.lock().unwrap();
+    let mut all = read_peers()?;
+    all.iter_mut().filter(|p| p.id == *id && !p.is_guest()).for_each(|p| p.addr = addr.into());
+    write_private(&data_dir().join("peers"), &all.iter().map(line).collect::<String>())
+}
+
 pub fn forget_peer(id: &Id, guest: bool) -> Result<()> {
     let _one = CHANGING.lock().unwrap();
     let text: String = read_peers()?.iter().filter(|p| p.id != *id || p.is_guest() != guest).map(line).collect();
@@ -251,7 +276,7 @@ fn line(p: &Peer) -> String {
 }
 
 /// Names come from the other machine and end up in dialogs and files.
-fn clean_name(b: &[u8]) -> String {
+pub fn clean_name(b: &[u8]) -> String {
     let s: String = String::from_utf8_lossy(b).chars().filter(|c| !c.is_control()).take(40).collect();
     if s.trim().is_empty() { "unnamed".into() } else { s }
 }
@@ -540,6 +565,10 @@ impl Door {
         s.set_read_timeout(Some(Duration::from_secs(4)))?;
         s.set_write_timeout(Some(Duration::from_secs(4)))?;
         let mut hello = [0; 21];
+        // Somebody only looked whether this computer is there.
+        if s.peek(&mut hello)? == 0 {
+            return Ok(None);
+        }
         s.read_exact(&mut hello)?;
         ensure!(hello[..4] == MAGIC[..], "not a remote-desktop viewer");
         let (mode, id): (u8, Id) = (hello[4], hello[5..].try_into()?);

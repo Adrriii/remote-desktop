@@ -1,0 +1,11 @@
+[package]
+name = "remote-desktop-server"
+version = "0.1.0"
+edition = "2024"
+description = "Keeps the accounts of remote-desktop: encrypted device lists that it cannot read"
+repository = "https://github.com/Adrriii/remote-desktop"
+
+[dependencies]
+anyhow = "1.0.105"
+rand = "0.10.5"
+sha2 = "0.11.3"

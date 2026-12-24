@@ -3,9 +3,11 @@
 Open and control any of your computers from any other, Windows or Linux, on the same network. Text
 stays pixel-exact, and the picture follows within a few milliseconds.
 
-**[Open remote.adri-web.dev](https://remote.adri-web.dev)** on each computer and click Install. They
-then all show up on that page; click one to open it. The first time, click "Let a new device in" on the
-page of that computer, and type the PIN it shows. From then on both can open each other.
+**[Open remote.adri-web.dev](https://remote.adri-web.dev)** on each computer, click Install and sign in to
+your account, once. They then all show up on that page; click one to open it.
+
+It also works without an account: click "Let a new device in" on the page of one computer, open it from
+the other, and type the PIN it shows. From then on both can open each other.
 
 ## What it does
 
@@ -58,10 +60,19 @@ The computers have to be on the same network, or both on Tailscale (use "Connect
 
 ## How it is protected
 
-- The two computers talk directly, encrypted with the Noise protocol. No server is involved.
-- A new device can only ask to be paired in the five minutes after somebody clicks "Let a new device in" on
+- The two computers talk directly, encrypted with the Noise protocol. The server never gets the screen, the
+  keyboard or files.
+- An account is a random secret that only its devices know. The device list is encrypted with it, and each
+  connection uses a key made from the two devices' own keys on that list (X25519). The server keeps the
+  secret only sealed with a key made from the password (Argon2id, on your computer). So whoever runs or
+  steals the server can neither read the list nor add a device to it. It does see internet addresses and
+  when devices are on, and could try to guess passwords, so take a good one.
+- Whoever knows the password can sign in and then open all the computers. The others show a message when a
+  device is added. A removed one is signed out and disconnected at once. There is no second factor.
+- A forgotten password can be replaced on any computer that is still signed in, and nowhere else.
+- Without an account, a new device can only ask to be paired in the five minutes after somebody clicks "Let a new device in" on
   this computer's page. At any other time nobody can make a PIN appear.
-- Pairing uses a PIN that works once (SPAKE2, so listening in does not help to guess it). Afterwards both
+- That pairing uses a PIN that works once (SPAKE2, so listening in does not help to guess it). Afterwards both
   computers can open each other, with full control, until they are removed on the page.
 - Only the local network and Tailscale addresses are answered.
 - The web page talks to the program through `127.0.0.1`, which answers that page only.
@@ -77,6 +88,10 @@ Windows with Rust, its `x86_64-unknown-linux-gnu` target, Zig, and
 Releases are signed. For your own, make a key with `cargo run --features dev -- new-key FILE`, put the
 line it prints in `src/update.rs` as `KEY`, and name the file in `REMOTE_DESKTOP_KEY`. Keep the file: without
 it, installed programs accept no more updates.
+
+`server/` keeps the accounts, one small file each: `remote-desktop-server PORT FOLDER` listens on
+127.0.0.1 for a web server that does HTTPS and passes `/api/` on to it, as in
+[server/apache.conf](server/apache.conf) and [server/remote-desktop.service](server/remote-desktop.service).
 
 To host the page yourself, change `SITE` in `src/agent.rs` and `package.py`, and the address in
 `src/ui.rs`, then serve `dist/` over HTTPS.

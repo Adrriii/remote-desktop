@@ -1,5 +1,5 @@
 // The page asks the app on this computer which devices it knows, and tells it which one to open.
-// Nothing about the devices is sent to the server this page came from.
+// Signing in goes through the app too: neither the password nor the devices' names reach the server.
 const LATEST = 'dev';
 const APP = 'http://127.0.0.1:47821';
 
@@ -25,6 +25,9 @@ let step = 'start';     // start, or installing once the download has begun
 let editing = null;     // id of the device being renamed, or 'address' while one is typed
 let opening = null;     // id of the device being opened
 let trouble = '';
+let account = 'signin'; // which form is up: signin, create or password
+let busy = '';          // what the account is being asked
+let refused = '';       // why it said no
 let asking = false;
 let shown = '';
 
@@ -46,6 +49,7 @@ const shapes = {
   pencil: 'M4 20l1-4.5L16.5 4 20 7.5 8.5 19zM14 6.5L17.5 10',
   bin: 'M4.5 7h15M9.5 7V4.5h5V7M6.5 7l1 12.5h9l1-12.5M10 11v5M14 11v5',
   down: 'M12 4v11M7 10.5l5 5 5-5M5 20h14',
+  person: 'M12 12a4 4 0 1 0 0-8 4 4 0 0 0 0 8zM4.5 20.5a7.5 7.5 0 0 1 15 0',
 };
 function icon(name) {
   const s = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
@@ -58,7 +62,7 @@ function icon(name) {
 }
 
 function draw() {
-  const now = JSON.stringify([data, access, step, editing, opening, trouble]);
+  const now = JSON.stringify([data, access, step, editing, opening, trouble, account, busy, refused, memory.get('alone')]);
   if (now === shown) return;
   shown = now;
   main.replaceChildren(...[
@@ -100,32 +104,41 @@ function device({ id, name, icon: shape, state, on, open, tools = true, guest = 
     h(open ? 'button' : 'div', { class: 'open', onclick: open }, icon(shape), words),
     tools && h('div', { class: 'tools' },
       h('button', { title: 'Rename', 'aria-label': `Rename ${name}`, onclick: () => { editing = key; draw(); } }, icon('pencil')),
-      h('button', { title: 'Remove', 'aria-label': `Remove ${name}`, onclick: () => remove(id, name, guest) }, icon('bin'))),
+      tools !== 'rename' && h('button', { title: 'Remove', 'aria-label': `Remove ${name}`, onclick: () => remove(id, name, guest) }, icon('bin'))),
     action && h('div', { class: 'tools' }, h('button', { class: 'plain', onclick: () => act(action[1]) }, action[0])));
 }
 
 function overview() {
   // Version 0.1 could only open or only be opened; updating brings the rest.
   const old = !data.sharing;
-  const list = data.devices.map(d => device({
+  const member = data.account;
+  const signedOut = data.account === null;
+  // Without an account, devices can be paired one by one.
+  const alone = signedOut && (data.devices.some(d => d.paired) || data.paired.length > 0 || memory.get('alone'));
+  if (signedOut && !alone) return [signIn(), h('p', { class: 'lead' }, h('button', { class: 'link', onclick: () => { memory.set('alone', '1'); draw(); } }, 'Use it without an account'))];
+  const list = data.devices.filter(d => !member || d.paired).map(d => device({
     id: d.id, name: d.name, icon: 'screen', on: d.online, tools: d.paired,
-    state: opening === d.id ? 'Opening…' : !d.paired ? 'New. Click “Let a new device in” on it, then open it here' : d.online ? 'Online' : 'Offline',
+    state: opening === d.id ? 'Openingâ€¦' : d.away ? 'Online, but not reachable from this network' : !d.paired ? 'New. Click â€œLet a new device inâ€ on it, then open it here' : d.online ? 'Online' : 'Offline',
     open: () => open(d.id),
   }));
   const viewer = data.paired?.find(p => p.id === data.viewer || p.name === data.viewer);
   const mine = data.viewer ? [`${viewer?.name || 'A device'} is connected`, !old && ['Disconnect', '/disconnect']]
     : { ask: ['Has to be allowed once before other devices can open it', ['Allow', '/share']],
       asks: ['Ready. Its desktop asks for permission each time it is opened'],
-      no: ['Other devices cannot open it: its desktop does not support that. On Wayland, GNOME and KDE Plasma do'] }[data.sharing] || ['Ready to be opened from your paired devices'];
+      no: ['Other devices cannot open it: its desktop does not support that. On Wayland, GNOME and KDE Plasma do'] }[data.sharing] || [`Ready to be opened from your ${member ? 'other' : 'paired'} devices`];
   return [
+    signedOut && signIn(),
     !(old && data.host) && h('section', {}, h('h2', {}, 'Remote devices'),
       list.length ? h('ul', { class: 'devices' }, list)
-        : h('p', { class: 'lead' }, 'No other computer found on this network yet. They appear here by themselves once remote-desktop is installed on them.')),
+        : h('p', { class: 'lead' }, member ? 'No other computer yet. Each one appears here once you sign in on it.' : 'No other computer found on this network yet. They appear here by themselves once remote-desktop is installed on them.')),
     !(old && !data.host) && h('section', {}, h('h2', {}, 'This device'),
-      h('ul', { class: 'devices' }, device({ id: 'me', name: data.name, icon: 'screen', on: !['ask', 'no'].includes(data.sharing), tools: false, state: mine[0], action: mine[1] }))),
+      h('ul', { class: 'devices' }, device({ id: data.id || 'me', name: data.name, icon: 'screen', on: !['ask', 'no'].includes(data.sharing), tools: member ? 'rename' : false, state: mine[0], action: mine[1] }))),
     data.paired?.length > 0 && h('section', {}, h('h2', {}, 'Can open this device'),
       h('ul', { class: 'devices' }, data.paired.map(p => device({ ...p, icon: 'screen', on: p === viewer, guest: true, state: p === viewer ? 'Connected' : 'Paired' })))),
-    h('section', {}, h('h2', {}, 'Add another computer'),
+    member && h('section', {}, h('h2', {}, 'Add another computer'),
+      h('p', { class: 'lead' }, `Open ${location.host} on it, click Install and sign in. It then shows up here.`)),
+    member && yourAccount(member),
+    !member && h('section', {}, h('h2', {}, signedOut ? 'Pair without an account' : 'Add another computer'),
       h('p', { class: 'lead' }, `Open ${location.host} on it and click Install.${data.adding == null ? '' : ' Then let it in here, once.'}`),
       data.adding === true && h('div', { class: 'note' },
         h('p', { class: 'waiting' }, h('span', {}, 'Waiting for the new device', h('small', {}, `On it, open ${data.name} from this page and type the PIN that shows up here. Both can then open each other.`))),
@@ -133,6 +146,104 @@ function overview() {
       data.adding === false && data.sharing !== 'no' && h('div', { class: 'buttons' }, h('button', { onclick: () => act('/letin') }, 'Let a new device in')),
       !(old && data.host) && (editing === 'address' ? byAddress() : h('button', { class: 'link', onclick: () => { editing = 'address'; draw(); } }, 'Not in the list? Connect with its address'))),
   ].filter(Boolean);
+}
+
+// ---------------------------------------------------------------- the account
+
+const forms = {
+  signin: {
+    title: 'Sign in to open your devices', go: 'Sign in', doing: 'Signing in', other: ['create', 'Create an account'],
+    text: 'Once on each computer. They then open each other without a PIN.',
+    fields: [['name', 'Name', 'username'], ['password', 'Password', 'current-password']],
+  },
+  create: {
+    title: 'Create your account', go: 'Create account', doing: 'Creating your account', other: ['signin', 'I have an account'],
+    text: 'Whoever knows the password can open all your computers, so choose one you use nowhere else. If you forget it, any computer that is still signed in can set a new one. Nobody else can, not even this site.',
+    fields: [['name', 'Name, any you like', 'username'], ['password', 'Password, at least 10 characters', 'new-password'], ['again', 'Password again', 'new-password']],
+  },
+  password: {
+    title: 'Set a new password', go: 'Save', doing: 'Saving',
+    text: 'Your computers stay signed in.',
+    fields: [['password', 'New password, at least 10 characters', 'new-password'], ['again', 'New password again', 'new-password']],
+  },
+};
+const made = {}; // the forms are kept, so that what was typed survives drawing
+
+function accountForm(kind) {
+  const f = forms[kind];
+  made[kind] ||= h('form', { class: 'account', onsubmit: e => { e.preventDefault(); send(kind, new FormData(e.target)); } },
+    // Tells password managers which account the new password is for.
+    kind === 'password' && h('input', { type: 'text', autocomplete: 'username', value: data.account.name, hidden: true, readonly: true }),
+    f.fields.map(([name, label, fill]) => h('label', {}, label,
+      h('input', { name, type: name === 'name' ? 'text' : 'password', autocomplete: fill, required: true, spellcheck: 'false', autocapitalize: 'none', maxlength: name === 'name' ? 64 : 250 }))),
+    h('div', { class: 'buttons' }, h('button', {}, f.go)));
+  const button = made[kind].querySelector('button');
+  button.disabled = !!busy;
+  button.textContent = busy ? `${f.doing}â€¦` : f.go;
+  return [refused && h('p', { class: 'trouble', role: 'alert' }, refused), made[kind]];
+}
+
+function show(kind) {
+  account = kind;
+  refused = '';
+  draw();
+  made[kind]?.querySelector('input:not([hidden])').focus();
+}
+
+function signIn() {
+  const kind = account === 'create' ? 'create' : 'signin';
+  const f = forms[kind];
+  return h('section', {}, h('h2', {}, f.title), h('p', { class: 'lead' }, f.text), accountForm(kind),
+    h('p', { class: 'lead' }, h('button', { class: 'link', onclick: () => show(f.other[0]) }, f.other[1])));
+}
+
+function yourAccount({ name, reached }) {
+  if (account === 'password') {
+    return h('section', {}, h('h2', {}, forms.password.title), h('p', { class: 'lead' }, forms.password.text), accountForm('password'),
+      h('p', { class: 'lead' }, h('button', { class: 'link', onclick: () => { delete made.password; show(''); } }, 'Cancel')));
+  }
+  const signOut = () => confirm('Sign out on this computer?', 'It can no longer open your other devices, nor they this one, until you sign in again.', 'Sign out', () => tell('signout'));
+  const erase = () => confirm('Delete your account?', 'All your computers are signed out and can no longer open each other. This cannot be undone.', 'Delete account', () => tell('delete'));
+  return h('section', {}, h('h2', {}, 'Your account'),
+    h('ul', { class: 'devices' }, device({ id: 'account', name, icon: 'person', on: reached, tools: false, state: reached ? 'Signed in' : 'Signed in, but the account cannot be reached. Devices on this network still work' })),
+    refused && h('p', { class: 'trouble', role: 'alert' }, refused),
+    h('div', { class: 'buttons' },
+      h('button', { class: 'plain', onclick: () => show('password') }, 'Change password'),
+      h('button', { class: 'plain', onclick: signOut }, 'Sign out'),
+      h('button', { class: 'link', onclick: erase }, 'Delete account')));
+}
+
+async function send(kind, form) {
+  const [name, password, again] = ['name', 'password', 'again'].map(k => form.get(k));
+  if (again != null && password !== again) {
+    refused = 'The two passwords are not the same.';
+    return draw();
+  }
+  if (await tell(kind, kind === 'password' ? password : `${name}\n${password}`)) {
+    for (const k in made) delete made[k];
+    account = 'signin';
+    draw();
+  }
+}
+
+// Whether it worked.
+async function tell(what, body = '') {
+  if (busy) return false;
+  [busy, refused] = [what, ''];
+  draw();
+  let ok = true;
+  try {
+    // Making a key from the password takes the app a moment, on purpose.
+    await call(`/account?do=${what}`, { method: 'POST', body }, 60000);
+  } catch (e) {
+    ok = false;
+    refused = e instanceof TypeError || e.name === 'TimeoutError' ? 'The app on this computer does not answer.' : e.message;
+  }
+  busy = '';
+  if (ok) account = 'signin';
+  await lookAgain();
+  draw();
+  return ok;
 }
 
 function byAddress() {
@@ -177,7 +288,7 @@ function setup() {
   }
   return h('section', {},
     h('h2', {}, 'All your computers, from any of them'),
-    h('p', { class: 'lead' }, 'Install remote-desktop on each of your Windows and Linux computers. Any of them can then open the others. They need to be on the same network.'),
+    h('p', { class: 'lead' }, 'Install remote-desktop on each of your Windows and Linux computers and sign in. Any of them can then open the others. They need to be on the same network.'),
     install('Install'),
     h('p', { class: 'lead' }, h('button', { class: 'link', onclick: () => { memory.set('installed', '1'); listen(); shown = ''; draw(); } }, 'Already installed on this computer')));
 }
@@ -188,23 +299,23 @@ function installing() {
     : access === 'denied' && h('p', { class: 'trouble' }, 'Your browser blocks this page from reaching the app. Click the icon left of the address, allow access to apps on this device, then reload.');
   const cancel = h('button', { class: 'link', onclick: () => { step = 'start'; if (!data) memory.set('installed', ''); draw(); } }, 'Back');
   const steps = os === 'windows' ? [
-    item('Open remote-desktop.exe', h('p', {}, 'It is in your browser’s downloads. Windows does not know this app yet: if it says it protected your PC, choose More info, then Run anyway.')),
+    item('Open remote-desktop.exe', h('p', {}, 'It is in your browserâ€™s downloads. Windows does not know this app yet: if it says it protected your PC, choose More info, then Run anyway.')),
     item('Click Install', h('p', {}, 'Windows asks once for permission, so that your other devices can reach this one.')),
     item('Come back here', allow || h('p', {}, 'This page continues by itself.')),
   ] : [
-    item('Open the downloaded file', h('p', {}, 'It is in your browser’s downloads. Your software app opens.')),
+    item('Open the downloaded file', h('p', {}, 'It is in your browserâ€™s downloads. Your software app opens.')),
     item('Click Install', h('p', {}, 'It asks for your password, as for any app.')),
     item('Start it', h('p', {}, 'Your browser asks whether to open remote-desktop: say yes.'), allow, h('div', { class: 'buttons' }, h('a', { class: 'button', href: 'remote-desktop:ready' }, 'Start'))),
-    item('Allow it to be opened', h('p', {}, 'Some desktops ask once: choose the screens, turn on “Allow Remote Interaction” if it is there, then click Share.')),
+    item('Allow it to be opened', h('p', {}, 'Some desktops ask once: choose the screens, turn on â€œAllow Remote Interactionâ€ if it is there, then click Share.')),
   ];
   return h('section', {}, h('h2', {}, os === 'windows' ? 'Three clicks left' : 'Almost there'), h('ol', { class: 'steps' }, steps), h('p', { class: 'waiting' }, 'Waiting for the app on this computer'), cancel);
 }
 
 // ---------------------------------------------------------------- talking to the app
 
-async function call(path, options = {}) {
+async function call(path, options = {}, patience = 4000) {
   // While the browser asks for permission the request waits, so it must not time out.
-  const signal = access === 'prompt' ? undefined : AbortSignal.timeout(4000);
+  const signal = access === 'prompt' ? undefined : AbortSignal.timeout(patience);
   const r = await fetch(APP + path, { ...options, signal, cache: 'no-store' });
   const body = await r.json();
   if (!r.ok) throw new Error(body.error || 'The app did not accept that.');
@@ -224,7 +335,14 @@ async function look() {
   }
   asking = false;
   await permission();
-  if (!editing) draw();
+  // Drawing would take the cursor out of a form.
+  if (!editing && !main.querySelector('form.account')?.contains(document.activeElement)) draw();
+}
+
+// After a change: an answer that was already on its way may be from before it.
+async function lookAgain() {
+  while (asking) await new Promise(r => setTimeout(r, 50));
+  await look();
 }
 
 async function act(path) {
@@ -234,7 +352,7 @@ async function act(path) {
   } catch (e) {
     trouble = e instanceof TypeError || e.name === 'TimeoutError' ? 'The app on this computer does not answer.' : e.message;
   }
-  await look();
+  await lookAgain();
 }
 
 async function open(id) {
@@ -247,17 +365,26 @@ async function open(id) {
 
 async function rename(id, name) {
   editing = null;
-  if (name) await act(`/rename?id=${id}&name=${encodeURIComponent(name)}`);
+  if (!name) return draw();
+  for (const d of [data, ...data.devices, ...data.paired || []]) if (d.id === id) d.name = name;
+  draw();
+  await act(`/rename?id=${id}&name=${encodeURIComponent(name)}`);
+}
+
+function confirm(title, text, button, then) {
+  const d = document.getElementById('ask');
+  d.querySelector('h2').textContent = title;
+  d.querySelector('p').textContent = text;
+  d.querySelector('[value=yes]').textContent = button;
+  d.returnValue = '';
+  d.onclose = () => { if (d.returnValue === 'yes') then(); };
+  d.showModal();
 }
 
 function remove(id, name, guest) {
-  const d = document.getElementById('ask');
-  d.querySelector('h2').textContent = `Remove ${name}?`;
-  d.querySelector('p').textContent = guest || data.host ? 'It can no longer open this device until you pair it again with a PIN.' : 'To open it again you will need a new PIN from its screen.';
-  d.querySelector('[value=yes]').textContent = 'Remove';
-  d.returnValue = '';
-  d.onclose = () => { if (d.returnValue === 'yes') act(`/forget?id=${id}${guest ? '&guest=1' : ''}`); };
-  d.showModal();
+  const text = data.devices.some(d => d.id === id && d.member) ? 'It is signed out of your account. None of your devices can open it any more, nor it them, until you sign in on it again.'
+    : guest || data.host ? 'It can no longer open this device until you pair it again with a PIN.' : 'To open it again you will need a new PIN from its screen.';
+  confirm(`Remove ${name}?`, text, 'Remove', () => act(`/forget?id=${id}${guest ? '&guest=1' : ''}`));
 }
 
 async function permission() {

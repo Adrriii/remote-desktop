@@ -357,7 +357,9 @@ unsafe fn menu(hwnd: HWND) {
     unsafe {
         let Ok(m) = CreatePopupMenu() else { return };
         let who = TRAY.lock().unwrap().connected.clone();
-        let peers = net::guests();
+        // Those of the account are removed on the page, for all its devices.
+        let mut peers = net::guests();
+        peers.retain(|p| !crate::account::is_member(&p.id));
         let item = |m: HMENU, id: usize, text: &str, on: bool| {
             let _ = AppendMenuW(m, if on { MF_STRING } else { MF_STRING | MF_GRAYED }, id, &HSTRING::from(text.replace('&', "&&")));
         };

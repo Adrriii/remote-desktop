@@ -1,0 +1,603 @@
+//! Accounts for remote-desktop. It keeps one small file per account and tells an account's devices
+//! about each other. All it holds is a hash of the account's name, a hash of a key derived from the
+//! password, and data encrypted on the devices with a key that never comes here. So whoever runs or
+//! steals this can neither read a device list nor add a device to one.
+//!
+//! Plain HTTP on 127.0.0.1, for a web server in front that does HTTPS and sets X-Forwarded-For.
+//! Requests are `POST /api/<verb>` with one `key value` pair per line, and so are the answers.
+use anyhow::{Context, Result, ensure};
+use sha2::{Digest, Sha256};
+use std::collections::HashMap;
+use std::fs;
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
+
+const MAX_BODY: usize = 300_000;
+const MAX_LIST: usize = 128_000; // hex digits
+const MAX_STATE: usize = 4_000;
+const MAX_DEVICES: usize = 64;
+const MAX_ACCOUNTS: usize = 20_000;
+const MAX_CONNECTIONS: usize = 800;
+/// Longest wait for news, below the usual limits of web servers and home routers.
+const MAX_HOLD: u64 = 40;
+/// A device that asked this recently is on. Longer than the pause between two of its requests.
+const FRESH: Duration = Duration::from_secs(15);
+
+type Fields = HashMap<String, String>;
+/// Status and body.
+type Answer = (u16, String);
+
+fn hash(s: &str) -> String {
+    Sha256::digest(s.as_bytes()).iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn random() -> String {
+    rand::random::<[u8; 32]>().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Compares two hashes without telling by the time taken how much of them matches.
+fn same(a: &str, b: &str) -> bool {
+    a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0, |d, (a, b)| d | (a ^ b)) == 0
+}
+
+fn is_hex(s: &str, len: usize) -> bool {
+    s.len() == len && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn is_blob(s: &str, most: usize) -> bool {
+    s.len() <= most && is_hex(s, s.len() & !1)
+}
+
+// ---------------------------------------------------------------- one account
+
+#[derive(Default, Clone)]
+struct Device {
+    /// Hash of the token it was given when it signed in.
+    token: String,
+    /// What it last told the others, encrypted.
+    state: String,
+    seen: Option<Instant>,
+    /// Requests waiting for news right now.
+    waiting: u32,
+}
+
+impl Device {
+    fn is_on(&self) -> bool {
+        self.waiting > 0 || self.seen.is_some_and(|t| t.elapsed() < FRESH)
+    }
+}
+
+#[derive(Default, Clone)]
+struct Account {
+    auth: String,
+    sealed: String,
+    version: u64,
+    list: String,
+    devices: HashMap<String, Device>,
+    /// Changes whenever a waiting device should hear something.
+    mark: u64,
+}
+
+impl Account {
+    fn text(&self) -> String {
+        let mut t = format!("auth {}\nsealed {}\nversion {}\nlist {}\n", self.auth, self.sealed, self.version, self.list);
+        for (id, d) in &self.devices {
+            t += &format!("device {id} {}\n", d.token);
+        }
+        t
+    }
+
+    fn read(text: &str) -> Option<Account> {
+        let mut a = Account::default();
+        for l in text.lines() {
+            let (k, v) = l.split_once(' ')?;
+            match k {
+                "auth" => a.auth = v.into(),
+                "sealed" => a.sealed = v.into(),
+                "version" => a.version = v.parse().ok()?,
+                "list" => a.list = v.into(),
+                "device" => {
+                    let (id, token) = v.split_once(' ')?;
+                    a.devices.insert(id.into(), Device { token: token.into(), ..Default::default() });
+                }
+                _ => {}
+            }
+        }
+        (a.version > 0 && !a.auth.is_empty()).then_some(a)
+    }
+
+    /// Everything about the devices, and the list itself for one that has an older one.
+    fn news(&self, have: u64) -> String {
+        let mut t = format!("mark {}\nversion {}\n", self.mark, self.version);
+        if have < self.version {
+            t += &format!("list {}\n", self.list);
+        }
+        for (id, d) in &self.devices {
+            t += &format!("device {id} {} {}\n", if d.is_on() { "on" } else { "off" }, d.state);
+        }
+        t
+    }
+}
+
+// ---------------------------------------------------------------- limits
+
+/// Counts events per name within a time, in memory only.
+#[derive(Default)]
+struct Limit(HashMap<String, (Instant, u32)>);
+
+impl Limit {
+    fn used(&mut self, name: &str, within: Duration) -> u32 {
+        if self.0.len() > 50_000 {
+            self.0.retain(|_, v| v.0.elapsed() < within);
+        }
+        self.0.get(name).filter(|v| v.0.elapsed() < within).map_or(0, |v| v.1)
+    }
+    fn count(&mut self, name: &str, within: Duration) {
+        let e = self.0.entry(name.into()).or_insert((Instant::now(), 0));
+        if e.0.elapsed() >= within {
+            *e = (Instant::now(), 0);
+        }
+        e.1 += 1;
+    }
+}
+
+const HOUR: Duration = Duration::from_secs(3600);
+const WHILE: Duration = Duration::from_secs(600);
+
+#[derive(Default)]
+struct Limits {
+    created: Limit,
+    wrong: Limit,
+}
+
+// ---------------------------------------------------------------- all of them
+
+struct Accounts {
+    dir: PathBuf,
+    all: Mutex<HashMap<String, Account>>,
+    changed: Condvar,
+    limits: Mutex<Limits>,
+}
+
+fn write_file(path: &Path, text: &str) -> Result<()> {
+    let tmp = path.with_extension("tmp");
+    let mut o = fs::OpenOptions::new();
+    o.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+    let mut f = o.open(&tmp)?;
+    f.write_all(text.as_bytes())?;
+    f.sync_all()?;
+    fs::rename(tmp, path)?;
+    Ok(())
+}
+
+fn say(status: u16, error: &str) -> Answer {
+    (status, format!("error {error}\n"))
+}
+
+impl Accounts {
+    fn open(dir: &Path) -> Result<Self> {
+        fs::create_dir_all(dir)?;
+        #[cfg(unix)]
+        fs::set_permissions(dir, std::os::unix::fs::PermissionsExt::from_mode(0o700))?;
+        let mut all = HashMap::new();
+        for f in fs::read_dir(dir)? {
+            let p = f?.path();
+            let user = p.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+            if p.extension().is_none_or(|e| e != "account") || !is_hex(&user, 64) {
+                continue;
+            }
+            // Going on without an account would let somebody else take its name.
+            let a = Account::read(&fs::read_to_string(&p)?).with_context(|| format!("{} is damaged", p.display()))?;
+            all.insert(user, a);
+        }
+        println!("{} accounts", all.len());
+        Ok(Accounts { dir: dir.into(), all: Mutex::new(all), changed: Condvar::new(), limits: Mutex::default() })
+    }
+
+    fn file(&self, user: &str) -> PathBuf {
+        self.dir.join(format!("{user}.account"))
+    }
+    /// Left behind by a deleted account, so that its devices know it was not just lost.
+    fn gone(&self, user: &str) -> PathBuf {
+        self.dir.join(format!("{user}.deleted"))
+    }
+
+    /// Changes an account on disk first, so that nothing is promised that a restart would undo.
+    fn change(&self, all: &mut HashMap<String, Account>, user: &str, mut a: Account) -> Result<()> {
+        a.mark += 1;
+        write_file(&self.file(user), &a.text())?;
+        all.insert(user.into(), a);
+        self.changed.notify_all();
+        Ok(())
+    }
+
+    fn answer(&self, verb: &str, f: &Fields, from: &str) -> Result<Answer> {
+        let get = |k: &str| f.get(k).map(String::as_str).unwrap_or("");
+        let (user, device, auth, list, sealed) = (get("user"), get("device"), get("auth"), get("list"), get("sealed"));
+        let version: u64 = get("version").parse().unwrap_or(0);
+        let ok = is_hex(user, 64)
+            && (device.is_empty() || is_hex(device, 32))
+            && (auth.is_empty() || is_hex(auth, 64))
+            && is_blob(list, MAX_LIST)
+            && is_blob(sealed, 400)
+            && is_blob(get("state"), MAX_STATE);
+        if !ok {
+            return Ok(say(400, "request"));
+        }
+        match verb {
+            "create" => {
+                if auth.is_empty() || device.is_empty() || sealed.is_empty() || list.is_empty() {
+                    return Ok(say(400, "request"));
+                }
+                let mut all = self.all.lock().unwrap();
+                if all.contains_key(user) {
+                    return Ok(say(409, "taken"));
+                }
+                let mut l = self.limits.lock().unwrap();
+                if l.created.used(from, HOUR) >= 10 || l.created.used("", HOUR) >= 200 || all.len() >= MAX_ACCOUNTS {
+                    return Ok(say(429, "busy"));
+                }
+                l.created.count(from, HOUR);
+                l.created.count("", HOUR);
+                drop(l);
+                let token = random();
+                let a = Account {
+                    auth: hash(auth),
+                    sealed: sealed.into(),
+                    version: 1,
+                    list: list.into(),
+                    devices: HashMap::from([(device.into(), Device { token: hash(&token), seen: Some(Instant::now()), ..Default::default() })]),
+                    mark: 0,
+                };
+                self.change(&mut all, user, a)?;
+                let _ = fs::remove_file(self.gone(user));
+                Ok((200, format!("token {token}\nversion 1\n")))
+            }
+            // With the password: `enter` hands out what the new device needs, `join` adds it.
+            "enter" | "join" => {
+                let mut all = self.all.lock().unwrap();
+                {
+                    let mut l = self.limits.lock().unwrap();
+                    if l.wrong.used(user, WHILE) >= 20 || l.wrong.used(from, WHILE) >= 40 {
+                        return Ok(say(429, "slow"));
+                    }
+                    // The same answer whether the name or the password is wrong.
+                    if !all.get(user).is_some_and(|a| same(&a.auth, &hash(auth))) {
+                        l.wrong.count(user, WHILE);
+                        l.wrong.count(from, WHILE);
+                        return Ok(say(403, "wrong"));
+                    }
+                }
+                let mut a = all[user].clone();
+                if verb == "enter" {
+                    return Ok((200, format!("sealed {}\nversion {}\nlist {}\n", a.sealed, a.version, a.list)));
+                }
+                if device.is_empty() || list.is_empty() {
+                    return Ok(say(400, "request"));
+                }
+                if version != a.version + 1 {
+                    return Ok(say(409, "version"));
+                }
+                if a.devices.len() >= MAX_DEVICES && !a.devices.contains_key(device) {
+                    return Ok(say(429, "full"));
+                }
+                let token = random();
+                (a.version, a.list) = (version, list.into());
+                a.devices.insert(device.into(), Device { token: hash(&token), seen: Some(Instant::now()), ..Default::default() });
+                self.change(&mut all, user, a)?;
+                Ok((200, format!("token {token}\nversion {version}\n")))
+            }
+            "wait" | "publish" | "password" | "delete" => self.member(verb, f, user, device, version),
+            _ => Ok(say(404, "request")),
+        }
+    }
+
+    /// What only a device that is signed in may ask.
+    fn member(&self, verb: &str, f: &Fields, user: &str, device: &str, version: u64) -> Result<Answer> {
+        let get = |k: &str| f.get(k).map(String::as_str).unwrap_or("");
+        let mut all = self.all.lock().unwrap();
+        let Some(a) = all.get(user) else {
+            return Ok(if self.gone(user).exists() { say(410, "deleted") } else { say(404, "unknown") });
+        };
+        if !a.devices.get(device).is_some_and(|d| same(&d.token, &hash(get("token")))) {
+            return Ok(say(401, "removed"));
+        }
+        let mut a = a.clone();
+        match verb {
+            "wait" => {
+                drop(all);
+                Ok(self.wait(user, device, get("state"), version, get("mark").parse().unwrap_or(0), Duration::from_secs(get("hold").parse().unwrap_or(0).min(MAX_HOLD))))
+            }
+            "publish" => {
+                let (list, remove) = (get("list"), get("remove"));
+                if list.is_empty() {
+                    return Ok(say(400, "request"));
+                }
+                if version != a.version + 1 {
+                    return Ok(say(409, "version"));
+                }
+                (a.version, a.list) = (version, list.into());
+                a.devices.remove(remove);
+                self.change(&mut all, user, a)?;
+                Ok((200, format!("version {version}\n")))
+            }
+            "password" => {
+                let (auth, sealed) = (get("auth"), get("sealed"));
+                if auth.is_empty() || sealed.is_empty() {
+                    return Ok(say(400, "request"));
+                }
+                (a.auth, a.sealed) = (hash(auth), sealed.into());
+                self.change(&mut all, user, a)?;
+                Ok((200, String::new()))
+            }
+            _ => {
+                write_file(&self.gone(user), "")?;
+                fs::remove_file(self.file(user))?;
+                all.remove(user);
+                self.changed.notify_all();
+                Ok((200, String::new()))
+            }
+        }
+    }
+
+    /// Answers at once when there is news since `mark`, else when some comes or the time is up.
+    fn wait(&self, user: &str, device: &str, state: &str, have: u64, mark: u64, hold: Duration) -> Answer {
+        let end = Instant::now() + hold;
+        let mut all = self.all.lock().unwrap();
+        {
+            let Some(d) = all.get_mut(user).and_then(|a| {
+                let d = a.devices.get(device)?;
+                // Coming on and moving to another network are news for the others.
+                if !d.is_on() || d.state != state {
+                    a.mark += 1;
+                }
+                a.devices.get_mut(device)
+            }) else {
+                return say(401, "removed");
+            };
+            (d.state, d.seen, d.waiting) = (state.into(), Some(Instant::now()), d.waiting + 1);
+        }
+        self.changed.notify_all();
+        loop {
+            let left = end.saturating_duration_since(Instant::now());
+            match all.get(user) {
+                Some(a) if a.devices.contains_key(device) && a.mark == mark && !left.is_zero() => {}
+                _ => break,
+            }
+            all = self.changed.wait_timeout(all, left).unwrap().0;
+        }
+        let Some(a) = all.get_mut(user) else { return say(410, "deleted") };
+        let Some(d) = a.devices.get_mut(device) else { return say(401, "removed") };
+        (d.waiting, d.seen) = (d.waiting.saturating_sub(1), Some(Instant::now()));
+        (200, a.news(have))
+    }
+
+    /// Tells the others about devices that stopped asking.
+    fn watch(&self) {
+        let mut on: HashMap<String, Vec<String>> = HashMap::new();
+        loop {
+            std::thread::sleep(Duration::from_secs(3));
+            let mut all = self.all.lock().unwrap();
+            let mut now = HashMap::new();
+            for (user, a) in all.iter_mut() {
+                let ids: Vec<String> = a.devices.iter().filter(|(_, d)| d.is_on()).map(|(i, _)| i.clone()).collect();
+                if on.get(user).is_some_and(|before| before.iter().any(|i| !ids.contains(i))) {
+                    a.mark += 1;
+                    self.changed.notify_all();
+                }
+                if !ids.is_empty() {
+                    now.insert(user.clone(), ids);
+                }
+            }
+            on = now;
+        }
+    }
+}
+
+// ---------------------------------------------------------------- HTTP
+
+struct Request {
+    verb: String,
+    fields: Fields,
+    from: String,
+}
+
+fn read_request(s: &mut TcpStream) -> Result<Request, Answer> {
+    let bad = || say(400, "request");
+    let mut buf = Vec::new();
+    let mut part = [0; 8192];
+    let head = loop {
+        if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break i;
+        }
+        if buf.len() > 16_384 {
+            return Err(bad());
+        }
+        match s.read(&mut part) {
+            Ok(n) if n > 0 => buf.extend_from_slice(&part[..n]),
+            _ => return Err(bad()),
+        }
+    };
+    let text = String::from_utf8_lossy(&buf[..head]).into_owned();
+    let mut lines = text.lines();
+    let first = lines.next().unwrap_or("");
+    let headers: Vec<(String, &str)> = lines.filter_map(|l| l.split_once(':')).map(|(k, v)| (k.to_ascii_lowercase(), v.trim())).collect();
+    let header = |k: &str| headers.iter().rfind(|h| h.0 == k).map(|h| h.1);
+    // Only the program asks here. A browser always says which page a POST comes from.
+    let verb = first.strip_prefix("POST /api/").and_then(|r| r.split(' ').next());
+    let (Some(verb), None) = (verb, header("origin")) else { return Err(say(404, "request")) };
+    let len: usize = header("content-length").and_then(|l| l.parse().ok()).ok_or_else(bad)?;
+    if len > MAX_BODY {
+        return Err(say(413, "request"));
+    }
+    let mut body = buf.split_off(head + 4);
+    while body.len() < len {
+        match s.read(&mut part) {
+            Ok(n) if n > 0 => body.extend_from_slice(&part[..n]),
+            _ => return Err(bad()),
+        }
+    }
+    body.truncate(len);
+    let body = String::from_utf8(body).map_err(|_| bad())?;
+    let fields = body.lines().filter_map(|l| l.split_once(' ')).map(|(k, v)| (k.into(), v.into())).collect();
+    // The last one was added by the web server in front; those before it are only claimed.
+    let from = header("x-forwarded-for").and_then(|v| v.rsplit(',').next()).unwrap_or("").trim().to_owned();
+    Ok(Request { verb: verb.into(), fields, from: network(&from) })
+}
+
+/// Somebody with IPv6 has at least a /64 to themselves, so that counts as one address.
+fn network(from: &str) -> String {
+    match from.parse() {
+        Ok(std::net::IpAddr::V6(a)) => format!("{:x?}", &a.segments()[..4]),
+        _ => from.into(),
+    }
+}
+
+fn handle(mut s: TcpStream, accounts: &Accounts) -> Result<()> {
+    s.set_read_timeout(Some(Duration::from_secs(10)))?;
+    s.set_write_timeout(Some(Duration::from_secs(10)))?;
+    let (status, body) = match read_request(&mut s) {
+        Ok(r) => accounts.answer(&r.verb, &r.fields, &r.from).unwrap_or_else(|e| {
+            eprintln!("{}: {e:#}", r.verb);
+            say(500, "server")
+        }),
+        Err(a) => a,
+    };
+    write!(s, "HTTP/1.1 {status} {}\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n{body}", if status == 200 { "OK" } else { "No" }, body.len())?;
+    Ok(())
+}
+
+fn serve(l: TcpListener, accounts: Arc<Accounts>) {
+    static OPEN: AtomicUsize = AtomicUsize::new(0);
+    for s in l.incoming().flatten() {
+        if OPEN.fetch_add(1, Relaxed) >= MAX_CONNECTIONS {
+            OPEN.fetch_sub(1, Relaxed);
+            continue;
+        }
+        let accounts = accounts.clone();
+        let started = std::thread::Builder::new().stack_size(256 << 10).spawn(move || {
+            let _ = handle(s, &accounts);
+            OPEN.fetch_sub(1, Relaxed);
+        });
+        if started.is_err() {
+            OPEN.fetch_sub(1, Relaxed);
+        }
+    }
+}
+
+fn main() -> Result<()> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    ensure!(args.len() == 2, "usage: remote-desktop-server PORT FOLDER");
+    let accounts = Arc::new(Accounts::open(args[1].as_ref())?);
+    let l = TcpListener::bind(("127.0.0.1", args[0].parse()?))?;
+    let a = accounts.clone();
+    std::thread::spawn(move || a.watch());
+    serve(l, accounts);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fields(p: &[(&str, &str)]) -> Fields {
+        p.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+    }
+    fn value<'a>(a: &'a Answer, k: &str) -> &'a str {
+        a.1.lines().find_map(|l| l.strip_prefix(k)?.strip_prefix(' ')).unwrap_or("")
+    }
+    fn fresh(name: &str) -> (PathBuf, Arc<Accounts>) {
+        let d = std::env::temp_dir().join(format!("rd-server-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        (d.clone(), Arc::new(Accounts::open(&d).unwrap()))
+    }
+
+    #[test]
+    fn a_whole_account() {
+        let (dir, a) = fresh("whole");
+        let (user, one, two) = ("a".repeat(64), "1".repeat(32), "2".repeat(32));
+        let (auth, bad) = ("b".repeat(64), "c".repeat(64));
+        let ask = |verb: &str, p: &[(&str, &str)]| {
+            let mut f = fields(p);
+            f.insert("user".into(), user.clone());
+            a.answer(verb, &f, "1.2.3.4").unwrap()
+        };
+        let made = ask("create", &[("device", &one), ("auth", &auth), ("sealed", "aa"), ("list", "01")]);
+        assert_eq!(made.0, 200);
+        let t1 = value(&made, "token").to_owned();
+        assert_eq!(ask("create", &[("device", &two), ("auth", &bad), ("sealed", "aa"), ("list", "01")]).0, 409);
+        assert_eq!(ask("enter", &[("auth", &bad)]).0, 403);
+        assert_eq!(ask("enter", &[]).0, 403);
+        assert_eq!(ask("join", &[("auth", &bad), ("device", &two), ("version", "2"), ("list", "02")]).0, 403);
+        assert_eq!(value(&ask("enter", &[("auth", &auth)]), "list"), "01");
+        assert_eq!(ask("join", &[("auth", &auth), ("device", &two), ("version", "1"), ("list", "02")]).0, 409);
+        let joined = ask("join", &[("auth", &auth), ("device", &two), ("version", "2"), ("list", "02")]);
+        let t2 = value(&joined, "token").to_owned();
+        // One device's token is no use to another one.
+        assert_eq!(ask("wait", &[("device", &one), ("token", &t2)]).0, 401);
+        assert_eq!(ask("wait", &[("device", &one)]).0, 401);
+        let news = ask("wait", &[("device", &one), ("token", &t1), ("version", "1"), ("state", "ff")]);
+        assert_eq!((news.0, value(&news, "list")), (200, "02"));
+        assert_eq!(value(&ask("wait", &[("device", &one), ("token", &t1), ("version", "2"), ("state", "ff")]), "list"), "");
+
+        // What was written is what is read again.
+        let again = Accounts::open(&dir).unwrap();
+        assert_eq!(again.all.lock().unwrap()[&user].text().lines().count(), 6);
+
+        // A removed device is out at once, also one that is waiting.
+        let mark = value(&ask("wait", &[("device", &two), ("token", &t2), ("version", "2")]), "mark").to_owned();
+        let (b, u, d, t) = (a.clone(), user.clone(), two.clone(), t2.clone());
+        let waiting = std::thread::spawn(move || {
+            let mut mark = mark;
+            loop {
+                let r = b.answer("wait", &fields(&[("user", &u), ("device", &d), ("token", &t), ("version", "2"), ("mark", &mark), ("hold", "20")]), "").unwrap();
+                if r.0 != 200 {
+                    return r.0;
+                }
+                mark = value(&r, "mark").into();
+            }
+        });
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(ask("publish", &[("device", &one), ("token", &t1), ("version", "3"), ("list", "03"), ("remove", &two)]).0, 200);
+        assert_eq!(waiting.join().unwrap(), 401);
+        assert_eq!(ask("publish", &[("device", &two), ("token", &t2), ("version", "4"), ("list", "04")]).0, 401);
+
+        assert_eq!(ask("password", &[("device", &one), ("token", &t1), ("auth", &bad), ("sealed", "bb")]).0, 200);
+        assert_eq!(ask("enter", &[("auth", &auth)]).0, 403);
+        assert_eq!(value(&ask("enter", &[("auth", &bad)]), "sealed"), "bb");
+        assert_eq!(ask("delete", &[("device", &one), ("token", &t1)]).0, 200);
+        assert_eq!(ask("wait", &[("device", &one), ("token", &t1)]).0, 410);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn guessing_gets_slow() {
+        let (dir, a) = fresh("guess");
+        let (user, auth) = ("d".repeat(64), "e".repeat(64));
+        let try_it = |from: &str| a.answer("enter", &fields(&[("user", &user), ("auth", &auth)]), from).unwrap().0;
+        assert!((0..20).all(|i| try_it(&i.to_string()) == 403));
+        assert_eq!(try_it("another place"), 429);
+        let make = |i: u32, from: &str| a.answer("create", &fields(&[("user", &format!("{i:064x}")), ("auth", &auth), ("device", &"1".repeat(32)), ("sealed", "aa"), ("list", "01")]), from).unwrap().0;
+        assert!((0..10).all(|i| make(i, "x") == 200));
+        assert_eq!((make(11, "x"), make(11, "y")), (429, 200));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn nothing_odd_gets_into_a_file() {
+        let (dir, a) = fresh("odd");
+        for (k, v) in [("user", "../../x"), ("device", "zz"), ("list", "0g"), ("sealed", "0"), ("state", "XY")] {
+            let mut f = fields(&[("user", &"a".repeat(64)), ("auth", &"b".repeat(64)), ("device", &"1".repeat(32)), ("sealed", "aa"), ("list", "01")]);
+            f.insert(k.into(), v.into());
+            assert_eq!(a.answer("create", &f, "").unwrap().0, 400, "{k}");
+        }
+        assert_eq!(network("2001:db8:1:2:3::4"), network("2001:db8:1:2:9::9"));
+        let _ = fs::remove_dir_all(dir);
+    }
+}

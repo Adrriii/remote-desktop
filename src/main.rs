@@ -1,6 +1,7 @@
 // Each system uses its own half of the shared code.
 #![allow(dead_code)]
 #![cfg_attr(windows, windows_subsystem = "windows")]
+mod account;
 mod agent;
 mod client;
 mod codec;

@@ -1,0 +1,14 @@
+# For ~/.config/systemd/user, with the program and its folder in ~/remote-desktop-server.
+[Unit]
+Description=remote-desktop accounts (127.0.0.1:47830)
+
+[Service]
+ExecStart=%h/remote-desktop-server/remote-desktop-server 47830 %h/remote-desktop-server/accounts
+Restart=always
+RestartSec=2
+UMask=0077
+NoNewPrivileges=yes
+MemoryMax=512M
+
+[Install]
+WantedBy=default.target

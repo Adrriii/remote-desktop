@@ -22,7 +22,7 @@ main > * + * { margin-top: 40px; }
 section > h2 + * { margin-top: 20px; }
 .lead { color: var(--soft); max-width: 60ch; }
 section > h2 + .lead { margin-top: 8px; }
-.lead + *, .steps + *, .buttons + .lead, .button + .lead, .waiting + .link { margin-top: 24px; }
+.lead + *, .steps + *, .buttons + .lead, .buttons + .link, .button + .lead, .waiting + .link { margin-top: 24px; }
 .steps + * { margin-top: 32px; }
 a { color: var(--text); text-underline-offset: 3px; }
 a:hover { color: var(--accent); }
@@ -62,6 +62,13 @@ svg { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-width:
 .address input { flex: 1 1 160px; }
 input { flex: 1; min-width: 0; font: inherit; color: var(--text); background: var(--ink); border: 1px solid var(--line); border-radius: 8px; padding: 9px 12px; min-height: 44px; }
 select { font: inherit; color: var(--text); background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 9px 12px; min-height: 44px; }
+
+.account { display: grid; gap: 16px; max-width: 360px; }
+.account label { display: grid; gap: 6px; font-size: 14px; color: var(--soft); }
+.account input { font-size: 16px; }
+.account .buttons { margin-top: 8px; }
+.lead + .account, .lead + .trouble, .trouble + .account, .account + .lead, .devices + .buttons, .devices + .trouble, .trouble + .buttons { margin-top: 24px; }
+button:disabled { opacity: .6; cursor: default; }
 
 .steps { list-style: none; counter-reset: step; padding: 0; display: grid; gap: 24px; max-width: 64ch; }
 .steps li { counter-increment: step; display: grid; grid-template-columns: 32px 1fr; column-gap: 16px; }

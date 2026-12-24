@@ -1,4 +1,5 @@
 //! Viewer logic without any window: finds the other computer, pairs, stays connected, decodes the picture.
+use crate::account;
 use crate::codec::{Canvas, Frame, Rect, decode};
 use crate::net::{self, Dialed, Inbox, Outbox, both, to_host, to_viewer};
 use crate::stream::ALL;
@@ -207,6 +208,12 @@ impl Client {
                     remember(&peer, addr)?;
                     self.view.lock().unwrap().host = peer.name.clone();
                     self.session(tx, rx, s, &peer)?;
+                    return Ok(true);
+                }
+                // Both are on the account's list, but that computer has not heard of it yet.
+                Ok(Dialed::NotPaired) if typed.is_none() && account::is_member(&peer.id) => {
+                    self.show(Stage::Refused(format!("{} does not know yet that this computer is in your account. It has to be online for that. Trying again in a moment.", peer.name)));
+                    std::thread::sleep(Duration::from_secs(1));
                     return Ok(true);
                 }
                 Ok(Dialed::NotPaired) => {
@@ -448,6 +455,9 @@ impl Client {
 
 /// Tells the person something when there is no window to show it in.
 pub fn notify(text: &str) {
+    if net::trial() {
+        return println!("NOTIFY {text}");
+    }
     #[cfg(target_os = "linux")]
     if let Ok(mut c) = std::process::Command::new("notify-send").args(["-a", "remote-desktop", "-i", "remote-desktop", "remote-desktop", text]).spawn() {
         std::thread::spawn(move || c.wait());
@@ -499,11 +509,12 @@ fn known(p: &net::Peer) -> Vec<SocketAddr> {
 /// Where to try paired PCs: seen on the LAN just now first, then every address they were ever
 /// reachable at, such as their Tailscale one.
 fn candidates(peers: &[net::Peer], typed: Option<&str>) -> Vec<(net::Peer, SocketAddr)> {
-    let Some(first) = peers.first() else { return vec![] };
     if let Some(t) = typed {
         let Ok(a) = resolve(t) else { return vec![] };
-        let p = peers.iter().find(|p| known(p).contains(&a)).unwrap_or(first);
-        return vec![(p.clone(), a)];
+        // Which one lives there now is not certain, but only the right one's key works.
+        let (mut v, others): (Vec<_>, Vec<_>) = peers.iter().cloned().partition(|p| known(p).contains(&a));
+        v.extend(others);
+        return v.into_iter().map(|p| (p, a)).collect();
     }
     let found = net::discover(Duration::from_millis(250)).unwrap_or_default();
     let mut v: Vec<(net::Peer, SocketAddr)> = Vec::new();
@@ -529,7 +540,7 @@ fn remember(peer: &net::Peer, addr: SocketAddr) -> Result<()> {
     net::save_peer(net::Peer { addr: list(all), ..peer.clone() })
 }
 
-fn learn<'a>(peer: &net::Peer, new: impl Iterator<Item = &'a str>) -> Result<()> {
+pub fn learn<'a>(peer: &net::Peer, new: impl Iterator<Item = &'a str>) -> Result<()> {
     let peer = net::devices().into_iter().find(|p| p.id == peer.id).ok_or_else(|| anyhow!("no longer paired"))?;
     let mut all = known(&peer);
     for a in new.filter_map(|a| a.parse().ok()) {
@@ -538,7 +549,7 @@ fn learn<'a>(peer: &net::Peer, new: impl Iterator<Item = &'a str>) -> Result<()>
         }
     }
     let addr = list(all);
-    if addr != peer.addr { net::save_peer(net::Peer { addr, ..peer }) } else { Ok(()) }
+    if addr != peer.addr { net::set_addresses(&peer.id, &addr) } else { Ok(()) }
 }
 
 fn list(mut all: Vec<SocketAddr>) -> String {

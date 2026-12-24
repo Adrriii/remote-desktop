@@ -295,7 +295,12 @@ pub fn demo_host(busy: bool) -> Result<()> {
     let l = TcpListener::bind((net::listen_on(), net::host_port()))?;
     std::thread::spawn(net::answer_discovery);
     println!("READY");
-    net::let_in(true);
+    // With a page of its own it is a whole computer; without, it only waits for a PIN.
+    if std::env::var_os("REMOTE_DESKTOP_DEMO_PAGE").is_some() {
+        std::thread::spawn(|| crate::agent::run(|_, _| Ok(())));
+    } else {
+        net::let_in(true);
+    }
     stream::serve(l, Door::new(Box::new(Printed)), Arc::new(Demo { busy: AtomicBool::new(busy), ..Default::default() }))
 }
 

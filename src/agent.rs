@@ -1,6 +1,6 @@
 //! Tiny local endpoint for the web page: lists the devices and opens them.
 //! Bound to 127.0.0.1 and answers only pages from SITE, so other websites can use neither.
-use crate::net;
+use crate::{account, net};
 use anyhow::Result;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -35,17 +35,24 @@ fn sharing() -> &'static str {
 }
 
 fn devices() -> String {
-    let (peers, guests) = (net::devices(), net::guests());
+    let ((mine, all), me) = (account::with_peers(), net::my_id().unwrap_or_default());
+    let (mut guests, peers): (Vec<_>, Vec<_>) = all.into_iter().partition(net::Peer::is_guest);
+    let is_member = |id: &net::Id| mine.as_ref().is_some_and(|a| a.members.iter().any(|m| m.id == *id));
+    guests.retain(|p| !is_member(&p.id));
     let found = net::discover(Duration::from_millis(300)).unwrap_or_default();
-    let row = |id: &net::Id, name: &str, paired: bool, on: bool| format!("{{\"id\":\"{}\",\"name\":{},\"paired\":{paired},\"online\":{on}}}", net::hex(id), json(name));
+    // "away": it is on, but there is no way to it from here.
+    let row = |id: &net::Id, name: &str, paired: bool, on: bool| format!("{{\"id\":\"{}\",\"name\":{},\"paired\":{paired},\"online\":{on},\"member\":{},\"away\":{}}}", net::hex(id), json(name), is_member(id), !on && account::is_on(id));
     let mut rows: Vec<String> = peers.iter().map(|p| row(&p.id, &p.name, true, crate::client::online(p, &found))).collect();
     rows.extend(found.iter().filter(|(id, ..)| !peers.iter().any(|p| p.id == *id)).map(|(id, name, _)| row(id, name, false, true)));
     let guests: Vec<String> = guests.iter().map(|p| format!("{{\"id\":\"{}\",\"name\":{}}}", net::hex(&p.id), json(&p.name))).collect();
     let viewer = crate::stream::current().map_or("null".into(), |s| format!("\"{}\"", net::hex(&s.id)));
+    let name = mine.as_ref().and_then(|a| Some(a.members.iter().find(|m| m.id == me)?.name.clone())).unwrap_or_else(net::my_name);
+    let signed_in = mine.as_ref().map_or("null".into(), |a| format!("{{\"name\":{},\"reached\":{}}}", json(&a.name), account::is_reached()));
     format!(
-        "{{\"version\":\"{}\",\"name\":{},\"sharing\":\"{}\",\"update\":\"{}\",\"adding\":{},\"viewer\":{viewer},\"paired\":[{}],\"devices\":[{}]}}",
+        "{{\"version\":\"{}\",\"id\":\"{}\",\"account\":{signed_in},\"name\":{},\"sharing\":\"{}\",\"update\":\"{}\",\"adding\":{},\"viewer\":{viewer},\"paired\":[{}],\"devices\":[{}]}}",
         crate::update::VERSION,
-        json(&net::my_name()),
+        net::hex(&me),
+        json(&name),
         sharing(),
         crate::update::state(),
         net::letting_in(),
@@ -82,7 +89,7 @@ fn is_address(a: &str) -> bool {
 }
 
 /// What to answer: status line and body. `open` starts the viewer.
-fn answer(request: &str, open: &dyn Fn(Option<net::Id>, Option<String>) -> Result<()>) -> (&'static str, String) {
+fn answer(request: &str, body: &str, open: &dyn Fn(Option<net::Id>, Option<String>) -> Result<()>) -> (&'static str, String) {
     let mut lines = request.lines();
     let first = lines.next().unwrap_or("");
     let header = |name: &str| request.lines().skip(1).filter_map(|l| l.split_once(':')).find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.trim());
@@ -95,6 +102,8 @@ fn answer(request: &str, open: &dyn Fn(Option<net::Id>, Option<String>) -> Resul
         [m, p] => (m, p),
         _ => return ("400 Bad Request", String::new()),
     };
+    // Name and password are lines of the body, as addresses end up in histories.
+    let (first_line, second_line) = body.split_once('\n').unwrap_or((body, ""));
     let id = query(path, "id").and_then(|s| net::unhex(&s));
     let done = |r: Result<()>| match r {
         Ok(()) => ("200 OK", "{}".into()),
@@ -107,6 +116,16 @@ fn answer(request: &str, open: &dyn Fn(Option<net::Id>, Option<String>) -> Resul
             Some(a) if !is_address(&a) => done(Err(anyhow::anyhow!("That is not an address. It looks like 192.168.1.20 or a computer name."))),
             a => done(open(id, a)),
         },
+        ("POST", "/account") => done(match query(path, "do").as_deref() {
+            Some("create") => account::create(first_line, second_line),
+            Some("signin") => account::sign_in(first_line, second_line),
+            Some("password") => account::set_password(body),
+            Some("signout") => account::sign_out(),
+            Some("delete") => account::delete(),
+            _ => Err(anyhow::anyhow!("not a request")),
+        }),
+        ("POST", "/forget") if id.as_ref().is_some_and(account::is_member) => done(account::remove(&id.unwrap_or_default())),
+        ("POST", "/rename") if id.as_ref().is_some_and(account::is_member) => done(account::rename(&id.unwrap_or_default(), &query(path, "name").unwrap_or_default())),
         ("POST", "/forget") if id.is_some() => {
             let guest = query(path, "guest").is_some();
             // A device that may no longer open this one does not stay connected either.
@@ -151,7 +170,17 @@ fn handle(mut s: TcpStream, open: &dyn Fn(Option<net::Id>, Option<String>) -> Re
             k => n += k,
         }
     }
-    let (status, body) = answer(&String::from_utf8_lossy(&buf[..n]), open);
+    let head = buf[..n].windows(4).position(|w| w == b"\r\n\r\n").map_or(n, |i| i + 4);
+    let request = String::from_utf8_lossy(&buf[..head]).into_owned();
+    let length = request.lines().filter_map(|l| l.split_once(':')).find(|(k, _)| k.eq_ignore_ascii_case("content-length")).and_then(|(_, v)| v.trim().parse().ok()).unwrap_or(0);
+    let mut body = buf[head..n].to_vec();
+    while body.len() < std::cmp::min(length, 4096) {
+        match s.read(&mut buf)? {
+            0 => break,
+            k => body.extend_from_slice(&buf[..k]),
+        }
+    }
+    let (status, body) = answer(&request, &String::from_utf8_lossy(&body), open);
     write!(
         s,
         "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: {SITE}\r\nAccess-Control-Allow-Methods: GET, POST\r\nAccess-Control-Allow-Private-Network: true\r\nVary: Origin\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n{body}",
@@ -162,6 +191,7 @@ fn handle(mut s: TcpStream, open: &dyn Fn(Option<net::Id>, Option<String>) -> Re
 
 pub fn run(open: impl Fn(Option<net::Id>, Option<String>) -> Result<()> + Send + Sync + 'static) -> Result<()> {
     let l = TcpListener::bind(("127.0.0.1", port()))?;
+    account::keep_in_touch();
     let open = std::sync::Arc::new(open);
     for s in l.incoming().flatten() {
         // Updated since it started: the new program takes over, and the page asks again.
@@ -184,12 +214,12 @@ mod tests {
 
     #[test]
     fn only_our_page_gets_in() {
-        let ask = |origin: &str, host: &str, line: &str| answer(&format!("{line} HTTP/1.1\r\nHost: {host}\r\nOrigin: {origin}\r\n\r\n"), &|_, _| Ok(())).0;
+        let ask = |origin: &str, host: &str, line: &str| answer(&format!("{line} HTTP/1.1\r\nHost: {host}\r\nOrigin: {origin}\r\n\r\n"), "", &|_, _| Ok(())).0;
         assert_eq!(ask(SITE, "127.0.0.1:47821", "OPTIONS /devices"), "204 No Content");
         assert_eq!(ask("https://evil.example", "127.0.0.1:47821", "GET /devices"), "403 Forbidden");
         assert_eq!(ask("https://remote.adri-web.dev.evil.example", "127.0.0.1:47821", "POST /open"), "403 Forbidden");
         assert_eq!(ask(SITE, "evil.example:47821", "POST /open"), "403 Forbidden");
-        assert_eq!(answer("GET /devices HTTP/1.1\r\nHost: 127.0.0.1:47821\r\n\r\n", &|_, _| Ok(())).0, "403 Forbidden");
+        assert_eq!(answer("GET /devices HTTP/1.1\r\nHost: 127.0.0.1:47821\r\n\r\n", "", &|_, _| Ok(())).0, "403 Forbidden");
         assert_eq!(ask(SITE, "127.0.0.1:47821", "POST /open?address=192.168.1.20"), "200 OK");
         assert!(is_address("some-pc.local:47820") && is_address("[fe80::1]:47820"));
         assert!(!is_address("--help") && !is_address("a b") && !is_address(""));
