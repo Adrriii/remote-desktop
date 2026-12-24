@@ -6,6 +6,7 @@ mod agent;
 mod client;
 mod far;
 mod health;
+mod wifi;
 mod codec;
 mod net;
 mod stream;

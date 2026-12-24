@@ -24,7 +24,7 @@ the other, and type the PIN it shows. From then on both can open each other.
 - Wakes a sleeping computer when you open it, if its hardware allows that.
 - Clipboard text both ways, files both ways, and sound.
 - Nothing stays on top of either screen. In full screen, rest the pointer at the top edge for the tabs.
-- Reconnects by itself, and keeps both computers awake while connected.
+- Bridges short gaps in the network, reconnects by itself, and keeps both computers awake while connected.
 - Updates itself.
 
 | Keys | |
@@ -53,6 +53,9 @@ the screen instead, once.
 
 Waking needs a computer that listens for it while it sleeps ("wake on LAN", mostly those with a network cable),
 and another computer of yours that is on in the same network.
+
+While connected over Wi-Fi, the program keeps the card from saving power, which delays and sometimes interrupts the
+picture, and sets it back afterwards. On Linux that takes the service ("Turn on").
 
 Computers in the same account reach each other from any network, with nothing to set up on the router. The
 connection is direct wherever the networks allow it. Some company, hotel and mobile networks do not; it then
@@ -91,7 +94,8 @@ address").
   and controls them. It is part of the system, needs an administrator once, and answers only the program of
   the person who installed it. Whoever can open the computer can answer its administrator prompts.
 - To explain a hang afterwards, a computer that was opened keeps notes in `health.txt` next to its settings: when
-  a connection started and ended, how long each step took, and how busy both computers were. Nothing of what is
+  a connection started and ended, how long each step took, how busy both computers were, and how strong the Wi-Fi
+  was and when it changed (never its name). Nothing of what is
   shown, typed or running, and it stays on these two computers.
 - The web page talks to the program through `127.0.0.1`, which answers that page only.
 - Updates come from the site and are installed only with a valid signature, and only when they are newer.

@@ -4,6 +4,7 @@ use crate::codec::{Canvas, Frame, Rect, decode};
 use crate::net::{self, Dialed, Inbox, Outbox, both, to_host, to_viewer};
 use crate::stream::ALL;
 use crate::ui::Stage;
+use crate::wifi::Watch;
 use anyhow::{Context, Result, anyhow, ensure};
 use rayon::prelude::*;
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
@@ -72,6 +73,22 @@ pub struct Client {
     ended: Mutex<Option<(String, Instant)>>,
     pin: Mutex<Option<String>>,
     pin_cv: Condvar,
+    /// The connection that takes over from one that went silent.
+    spare: Mutex<Option<Up>>,
+    wifi: Mutex<Option<Arc<Watch>>>,
+}
+
+type Up = (net::Peer, net::Tx, net::Rx, net::Link);
+
+/// Something comes at least every half second, so after this it looks for another way in.
+const QUIET: Duration = Duration::from_millis(1000);
+
+#[derive(Clone, Copy)]
+enum End {
+    NotYet,
+    /// Without being asked to.
+    Lost(Instant),
+    Wanted,
 }
 
 pub fn picture_hash(f: &Frame) -> u64 {
@@ -115,6 +132,8 @@ impl Client {
             ended: Mutex::default(),
             pin: Mutex::new(None),
             pin_cv: Condvar::new(),
+            spare: Mutex::default(),
+            wifi: Mutex::default(),
         })
     }
 
@@ -219,6 +238,11 @@ impl Client {
 
     /// One attempt. True when something was reached, false when no PC was found.
     fn once(self: &Arc<Self>, wrong: &mut Option<String>) -> Result<bool> {
+        let spare = self.spare.lock().unwrap().take();
+        if let Some((peer, tx, rx, s)) = spare {
+            self.session(tx, rx, s, &peer, false)?;
+            return Ok(true);
+        }
         let typed = self.address.lock().unwrap().clone();
         let mut unknown = None;
         let mut unsure = None;
@@ -240,7 +264,7 @@ impl Client {
                             Some(false) => {}
                         }
                         self.view.lock().unwrap().host = peer.name.clone();
-                        self.session(tx, rx, s, &peer)?;
+                        self.session(tx, rx, s, &peer, way.is_some())?;
                         return Ok(true);
                     }
                     // Both are on the account's list, but that computer has not heard of it yet.
@@ -337,7 +361,50 @@ impl Client {
         Ok(())
     }
 
-    fn session(self: &Arc<Self>, mut tx: net::Tx, mut rx: net::Rx, sock: net::Link, peer: &net::Peer) -> Result<()> {
+    /// Watches over a connection on the same network. When it goes silent, new ones are tried right away
+    /// and several times a second: what was lost in a gap is only sent again after ever longer waits, so
+    /// a new one often gets through first. The old one stays until a new one does.
+    fn stand_by(&self, peer: &net::Peer, old: &net::Link, heard: &Mutex<Instant>, end: &Mutex<End>) {
+        let Ok(to) = old.peer_addr() else { return };
+        let quiet = || heard.lock().unwrap().elapsed();
+        let (tx, rx) = mpsc::channel();
+        let mut tried: Option<Instant> = None;
+        loop {
+            let lost = match *end.lock().unwrap() {
+                End::Wanted => return,
+                End::Lost(at) if at.elapsed() > Duration::from_secs(4) => return,
+                End::Lost(_) => true,
+                End::NotYet => false,
+            };
+            if quiet() < QUIET {
+                if lost {
+                    // It answered until the end, so this is not about the network.
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+                while rx.try_recv().is_ok() {}
+                continue;
+            }
+            if tried.is_none_or(|t| t.elapsed() > Duration::from_millis(250)) {
+                tried = Some(Instant::now());
+                let tx = tx.clone();
+                std::thread::spawn(move || TcpStream::connect_timeout(&to, Duration::from_millis(1000)).map(|s| tx.send(s)));
+            }
+            let Ok(s) = rx.recv_timeout(Duration::from_millis(50)) else { continue };
+            // There is a way again. The old one may have found it too, and then nothing has to start over.
+            std::thread::sleep(Duration::from_millis(80));
+            if quiet() < QUIET && !lost {
+                continue;
+            }
+            if let Ok(Dialed::Up(tx, rx, s)) = net::enter(s, net::VIEW, &peer.key) {
+                *self.spare.lock().unwrap() = Some((peer.clone(), tx, rx, s));
+                let _ = old.shutdown(std::net::Shutdown::Both);
+                return;
+            }
+        }
+    }
+
+    fn session(self: &Arc<Self>, mut tx: net::Tx, mut rx: net::Rx, sock: net::Link, peer: &net::Peer, far: bool) -> Result<()> {
         // The host pings every 500 ms, so silence means the link is gone.
         sock.set_read_timeout(Some(Duration::from_millis(2500)))?;
         let out = Arc::new(Outbox::default());
@@ -352,19 +419,45 @@ impl Client {
                 let _ = sock.shutdown(std::net::Shutdown::Both);
             })
         };
+        let end = Arc::new(Mutex::new(End::NotYet));
+        let heard = rx.heard.clone();
+        let watch = (!far).then(|| {
+            let (me, peer, sock, heard, end) = (self.clone(), peer.clone(), sock.clone(), heard.clone(), end.clone());
+            std::thread::spawn(move || me.stand_by(&peer, &sock, &heard, &end))
+        });
+        let wifi = {
+            let mut w = self.wifi.lock().unwrap();
+            let new = Watch::renewed(w.take(), sock.peer_addr().ok());
+            *w = Some(new.clone());
+            new
+        };
         let last = self.ended.lock().unwrap().take();
         let last = last.map_or("first connection".into(), |(why, at)| format!("back after {} ms, had ended with: {why}", at.elapsed().as_millis()));
         out.urgent(both::HEALTH, format!("version {}, running for {} s, {last}", crate::update::VERSION, self.began.elapsed().as_secs()).into_bytes());
-        let r = self.receive(&mut rx, &out, peer);
-        let why = r.as_ref().err().map_or("closed".into(), |e| format!("{e:#}"));
-        *self.ended.lock().unwrap() = Some((format!("{why}; {}", out.health.summary()), Instant::now()));
+        let r = self.receive(&mut rx, &out, peer, &wifi);
+        let at = Instant::now();
+        let silent = heard.lock().unwrap().elapsed();
+        out.health.took("silence", silent.saturating_sub(Duration::from_millis(500)));
+        if r.is_err() {
+            wifi.tell_again();
+        }
+        *end.lock().unwrap() = if r.is_ok() || self.paused.load(Relaxed) { End::Wanted } else { End::Lost(at) };
         out.close();
         let _ = sock.shutdown(std::net::Shutdown::Both);
+        if let Some(w) = watch {
+            if !w.is_finished() && silent > QUIET {
+                self.show_waiting(false);
+            }
+            let _ = w.join();
+        }
         let _ = writer.join();
-        r
+        let taken = self.spare.lock().unwrap().is_some();
+        let why = r.as_ref().err().map_or("closed".into(), |e| if taken { "silence, and a new one took over".into() } else { format!("{e:#}") });
+        *self.ended.lock().unwrap() = Some((format!("{why}; {}{}", out.health.summary(), wifi.summary()), at));
+        if taken { Ok(()) } else { r }
     }
 
-    fn receive(&self, rx: &mut net::Rx, out: &Outbox, peer: &net::Peer) -> Result<()> {
+    fn receive(&self, rx: &mut net::Rx, out: &Outbox, peer: &net::Peer, wifi: &Watch) -> Result<()> {
         let mut groups: Vec<Vec<u8>> = Vec::new();
         let mut inbox = Inbox::default();
         let mut sound: Option<mpsc::SyncSender<Vec<u8>>> = None;
@@ -380,11 +473,14 @@ impl Client {
             let (kind, b) = r?;
             if looked.elapsed() > Duration::from_secs(1) {
                 looked = Instant::now();
-                if let Some(t) = out.health.felt() {
+                for t in wifi.notes() {
                     out.urgent(both::HEALTH, t.into_bytes());
+                }
+                if let Some(t) = out.health.felt() {
+                    out.urgent(both::HEALTH, (t + &wifi.summary()).into_bytes());
                 } else if told.elapsed() > crate::health::EVERY {
                     told = Instant::now();
-                    out.urgent(both::HEALTH, out.health.summary().into_bytes());
+                    out.urgent(both::HEALTH, (out.health.summary() + &wifi.summary()).into_bytes());
                 }
             }
             match kind {

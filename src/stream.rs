@@ -226,6 +226,7 @@ pub struct Session {
     pub audio: AtomicBool,
     /// Position and size of the shown screen on the machine's desktop.
     area: Mutex<(i32, i32, i32, i32)>,
+    wifi: Arc<crate::wifi::Watch>,
 }
 
 impl Session {
@@ -322,6 +323,7 @@ fn view(peer: &net::Peer, mut tx: net::Tx, mut rx: net::Rx, sock: net::Link, m: 
         id: peer.id,
         stop: AtomicBool::new(false),
         out: Arc::default(),
+        wifi: crate::wifi::Watch::new(sock.peer_addr().ok()),
         sock,
         acks: Mutex::new(Acks { waiting: VecDeque::new(), far: far.then(Far::new), rate, delay: vec![] }),
         want: AtomicUsize::new(0),
@@ -359,7 +361,7 @@ fn view(peer: &net::Peer, mut tx: net::Tx, mut rx: net::Rx, sock: net::Link, m: 
     let r = input(&s, &mut rx, &**m);
     let unseen = s.acks.lock().unwrap().waiting.front().map_or(0, |w| w.2.elapsed().as_millis());
     let why = r.as_ref().err().map_or("ended here".into(), |e| format!("{e:#}"));
-    health::write(&format!("{} gone: {why}; oldest unseen picture {unseen} ms; {}", s.name, s.out.health.summary()));
+    health::write(&format!("{} gone: {why}; oldest unseen picture {unseen} ms; {}{}", s.name, s.out.health.summary(), s.wifi.summary()));
     s.end();
     for t in threads {
         let _ = t.join();
@@ -377,12 +379,15 @@ fn watch_over(s: &Session, _: &dyn Machine) {
                 std::thread::sleep(Duration::from_millis(100));
             }
         }
-        if let Some(t) = s.out.health.felt() {
+        for t in s.wifi.notes() {
             health::write(&t);
+        }
+        if let Some(t) = s.out.health.felt() {
+            health::write(&(t + &s.wifi.summary()));
         }
         if told.elapsed() > health::EVERY {
             told = Instant::now();
-            health::write(&s.out.health.summary());
+            health::write(&(s.out.health.summary() + &s.wifi.summary()));
         }
     }
 }
@@ -708,7 +713,8 @@ fn acknowledge(s: &Session, id: u32) {
 fn input(s: &Session, rx: &mut net::Rx, m: &dyn Machine) -> Result<()> {
     let mut held: HashSet<(bool, u16)> = HashSet::new();
     let mut inbox = Inbox::default();
-    let mut told = Instant::now() - Duration::from_secs(1);
+    // Lines of notes it may still send, so that it cannot fill the disk: two a second, or many at once.
+    let (mut lines, mut told) = (30.0f32, Instant::now());
     let r = loop {
         let (kind, b) = match rx.recv() {
             Ok(x) => x,
@@ -749,8 +755,13 @@ fn input(s: &Session, rx: &mut net::Rx, m: &dyn Machine) -> Result<()> {
                 let sent = Duration::from_millis(u64::from_le_bytes(b[..].try_into()?));
                 s.out.health.took("network", s.since.elapsed().saturating_sub(sent));
             }
-            (both::HEALTH, _) if told.elapsed() > Duration::from_millis(500) => {
+            (both::HEALTH, _) => {
+                lines = (lines + told.elapsed().as_secs_f32() * 2.0).min(30.0);
                 told = Instant::now();
+                if lines < 1.0 {
+                    continue;
+                }
+                lines -= 1.0;
                 health::write(&format!("  {}: {}", s.name, health::clean(&b)));
             }
             (both::VERSION, _) => crate::update::heard_of(&String::from_utf8_lossy(&b)),

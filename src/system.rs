@@ -7,7 +7,7 @@ use crate::net::{self, Door, PinDialog, log, to_viewer};
 use crate::stream::{self, Got, Input, Machine, Screen, Session, Shot, Source};
 use crate::uinput::Desk;
 use crate::wire::{self, LOST, ask, put, read_input, read_screen, read_shot, write_input, write_screen, write_shot};
-use crate::{linux, portal, update, x, xhost};
+use crate::{linux, portal, update, wifi, x, xhost};
 use anyhow::{Context, Result, bail, ensure};
 use std::net::{IpAddr, TcpListener};
 use std::os::unix::fs::{MetadataExt, PermissionsExt, chown};
@@ -78,6 +78,7 @@ static STANDBY: Mutex<Option<Child>> = Mutex::new(None);
 
 pub fn run() -> Result<()> {
     update::settle();
+    calm_down_after_all();
     let desk = Arc::new(Desk::new()?);
     let dir = Path::new(DOOR).parent().unwrap();
     std::fs::create_dir_all(dir)?;
@@ -146,6 +147,7 @@ impl Drop for Presence {
 
 fn serve(mut f: UnixStream, uid: u32, desk: &Desk) -> Result<()> {
     let (mut source, mut present, mut pressed) = (None::<kms::Capture>, None, false);
+    let mut calm = None::<Calm>;
     let mut allowed = owner() == Some(uid);
     let r = loop {
         let q = match wire::get(&mut f) {
@@ -181,6 +183,12 @@ fn serve(mut f: UnixStream, uid: u32, desk: &Desk) -> Result<()> {
                 desk.wake();
                 continue;
             }
+            // No saving power on this Wi-Fi card, for as long as this stays open.
+            b'L' => match &calm {
+                Some(c) => c.again(),
+                None => Calm::new(&String::from_utf8_lossy(rest)).map(|c| calm = Some(c)),
+            }
+            .map(|()| vec![]),
             b'P' => {
                 kms::set_places(String::from_utf8_lossy(rest).lines().filter_map(read_place).collect());
                 Ok(vec![])
@@ -216,6 +224,67 @@ fn serve(mut f: UnixStream, uid: u32, desk: &Desk) -> Result<()> {
     }
     drop(present);
     r
+}
+
+/// The cards that should not save power for now, how often that is wanted, and whether they did before.
+static CALM: Mutex<Vec<(String, usize, bool)>> = Mutex::new(vec![]);
+
+/// Keeps one from saving power for as long as somebody looks at a screen through it.
+struct Calm(String);
+
+impl Calm {
+    fn new(name: &str) -> Result<Self> {
+        let i = wifi::index(name).context("no Wi-Fi card")?;
+        let mut all = CALM.lock().unwrap();
+        match all.iter_mut().find(|c| c.0 == name) {
+            Some(c) => c.1 += 1,
+            None => {
+                let saved = wifi::power_saving(i)?;
+                all.push((name.into(), 1, saved));
+                keep_calm_list(&all);
+            }
+        }
+        drop(all);
+        let c = Calm(name.into());
+        c.again()?;
+        Ok(c)
+    }
+    /// The system sets it anew when it joins a network.
+    fn again(&self) -> Result<()> {
+        let i = wifi::index(&self.0).context("no Wi-Fi card")?;
+        if wifi::power_saving(i)? { wifi::save_power(i, false) } else { Ok(()) }
+    }
+}
+
+impl Drop for Calm {
+    fn drop(&mut self) {
+        let mut all = CALM.lock().unwrap();
+        let Some(at) = all.iter().position(|c| c.0 == self.0) else { return };
+        all[at].1 -= 1;
+        if all[at].1 == 0 {
+            let (name, _, saved) = all.remove(at);
+            if let Some(i) = wifi::index(&name).filter(|_| saved) {
+                if let Err(e) = wifi::save_power(i, true) {
+                    log(&format!("{name}: {e:#}"));
+                }
+            }
+            keep_calm_list(&all);
+        }
+    }
+}
+
+/// In case this ends without undoing it.
+fn keep_calm_list(all: &[(String, usize, bool)]) {
+    let file = Path::new(HOME).join("wifi");
+    let text: String = all.iter().filter(|c| c.2).map(|c| format!("{}\n", c.0)).collect();
+    let _ = if text.is_empty() { std::fs::remove_file(file) } else { std::fs::write(file, text) };
+}
+fn calm_down_after_all() {
+    let file = Path::new(HOME).join("wifi");
+    for i in std::fs::read_to_string(&file).unwrap_or_default().lines().filter_map(wifi::index) {
+        let _ = wifi::save_power(i, true);
+    }
+    let _ = std::fs::remove_file(file);
 }
 
 fn dismiss_standby() {
@@ -383,6 +452,21 @@ pub fn installed() -> bool {
 pub fn replace(offer: &str, program: &Path) -> Result<()> {
     let data = std::fs::read(program)?;
     ask(&mut connect()?, &[b"U", &(offer.len() as u32).to_le_bytes()[..], offer.as_bytes(), &data].concat()).map(drop)
+}
+
+/// Asks the service to keep a Wi-Fi card from saving power until `held` is dropped. Without the service,
+/// or with one from before 0.5.1, it stays as it is.
+pub fn keep_calm(card: &str, held: &mut Option<UnixStream>) {
+    // Twice, as the service may have started again since the last time.
+    for _ in 0..2 {
+        if held.is_none() {
+            *held = connect().ok().filter(|s| s.set_read_timeout(Some(Duration::from_secs(3))).is_ok());
+        }
+        if held.as_mut().is_none_or(|s| ask(s, &[b"L", card.as_bytes()].concat()).is_ok()) {
+            break;
+        }
+        *held = None;
+    }
 }
 
 const KEPT: [&str; 4] = ["id", "account", "peers", "wake"];

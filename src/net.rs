@@ -319,6 +319,8 @@ pub struct Rx {
     nonce: u64,
     plain: Vec<u8>,
     at: usize,
+    /// When something last arrived, even if only a part of a message.
+    pub heard: Arc<Mutex<Instant>>,
 }
 
 impl Tx {
@@ -362,6 +364,7 @@ impl Rx {
         while done < out.len() {
             if self.at == self.plain.len() {
                 let c = read_block(&self.s)?;
+                *self.heard.lock().unwrap() = Instant::now();
                 ensure!(c.len() >= 16, "short record");
                 self.plain.resize(c.len(), 0);
                 let n = self.crypto.read_message(self.nonce, &c, &mut self.plain)?;
@@ -404,7 +407,7 @@ fn prologue(mode: u8, id: &Id) -> Vec<u8> {
 
 fn channel(s: &Link, c: StatelessTransportState) -> (Tx, Rx) {
     let crypto = Arc::new(c);
-    (Tx { s: s.clone(), crypto: crypto.clone(), nonce: 0, buf: Vec::new() }, Rx { s: s.clone(), crypto, nonce: 0, plain: Vec::new(), at: 0 })
+    (Tx { s: s.clone(), crypto: crypto.clone(), nonce: 0, buf: Vec::new() }, Rx { s: s.clone(), crypto, nonce: 0, plain: Vec::new(), at: 0, heard: Arc::new(Mutex::new(Instant::now())) })
 }
 
 fn noise(s: &TcpStream, start: bool, key: &Key, prologue: &[u8]) -> Result<StatelessTransportState> {
@@ -429,7 +432,10 @@ pub const FILES: u8 = b'F';
 const PAIR: u8 = b'P';
 
 fn dial(addr: SocketAddr) -> Result<Link> {
-    let s = TcpStream::connect_timeout(&addr, Duration::from_millis(1500))?;
+    prepare(TcpStream::connect_timeout(&addr, Duration::from_millis(1500))?)
+}
+
+fn prepare(s: TcpStream) -> Result<Link> {
     s.set_nodelay(true)?;
     s.set_read_timeout(Some(Duration::from_secs(4)))?;
     s.set_write_timeout(Some(Duration::from_secs(4)))?;
@@ -443,7 +449,17 @@ pub enum Dialed {
 }
 
 pub fn connect(addr: SocketAddr, mode: u8, key: &Key) -> Result<Dialed> {
-    let s = dial(addr)?;
+    greet(dial(addr)?, mode, key)
+}
+
+/// Goes on with a connection that was only opened so far, which the other side takes no notice of.
+pub fn enter(s: TcpStream, mode: u8, key: &Key) -> Result<Dialed> {
+    let s = prepare(s)?;
+    s.set_read_timeout(Some(Duration::from_millis(1500)))?;
+    greet(s, mode, key)
+}
+
+fn greet(s: Link, mode: u8, key: &Key) -> Result<Dialed> {
     let hello = prologue(mode, &my_id()?);
     (&*s).write_all(&hello)?;
     if read_byte(&s)? != 1 {
