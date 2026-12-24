@@ -19,15 +19,21 @@ const memory = {
   set: (k, v) => { try { localStorage.setItem(k, v); } catch { /* private window */ } },
 };
 
+// An invite comes as the end of the link that opened this page, and has to last until the app is installed.
+let invited = location.hash.match(/^#invite=([0-9a-f]{32})$/)?.[1] || memory.get('invite') || '';
+if (location.hash) history.replaceState(null, '', location.pathname);
+if (invited) memory.set('invite', invited);
+
 let data = null;        // the app's last answer
 let access = 'granted'; // whether the browser lets this page reach the app: granted, prompt or denied
 let step = 'start';     // start, or installing once the download has begun
 let editing = null;     // id of the device being renamed, or 'address' while one is typed
 let opening = null;     // id of the device being opened
 let trouble = '';
-let account = 'signin'; // which form is up: signin, create or password
+let account = invited ? 'create' : 'signin'; // which form is up: signin, create or password
 let busy = '';          // what the account is being asked
 let refused = '';       // why it said no
+let link = '';          // the invite made last, to give to somebody
 let asking = false;
 let shown = '';
 
@@ -62,7 +68,7 @@ function icon(name) {
 }
 
 function draw() {
-  const now = JSON.stringify([data, access, step, editing, opening, trouble, account, busy, refused, memory.get('alone')]);
+  const now = JSON.stringify([data, access, step, editing, opening, trouble, account, busy, refused, link, memory.get('alone')]);
   if (now === shown) return;
   shown = now;
   main.replaceChildren(...[
@@ -118,7 +124,7 @@ function overview() {
   if (signedOut && !alone) return [signIn(), h('p', { class: 'lead' }, h('button', { class: 'link', onclick: () => { memory.set('alone', '1'); draw(); } }, 'Use it without an account'))];
   const list = data.devices.filter(d => !member || d.paired).map(d => device({
     id: d.id, name: d.name, icon: 'screen', on: d.online, tools: d.paired,
-    state: opening === d.id ? 'Openingâ€¦' : !d.paired ? 'New. Click â€œLet a new device inâ€ on it, then open it here' : d.online ? 'Online' : 'Offline',
+    state: opening === d.id ? 'Opening…' : !d.paired ? 'New. Click “Let a new device in” on it, then open it here' : d.online ? 'Online' : 'Offline',
     open: () => open(d.id),
   }));
   const viewer = data.paired?.find(p => p.id === data.viewer || p.name === data.viewer);
@@ -138,6 +144,7 @@ function overview() {
     member && h('section', {}, h('h2', {}, 'Add another computer'),
       h('p', { class: 'lead' }, `Open ${location.host} on it, click Install and sign in. It then shows up here.`)),
     member && yourAccount(member),
+    member?.invites != null && otherPeople(member),
     !member && h('section', {}, h('h2', {}, signedOut ? 'Pair without an account' : 'Add another computer'),
       h('p', { class: 'lead' }, `Open ${location.host} on it and click Install.${data.adding == null ? '' : ' Then let it in here, once.'}`),
       data.adding === true && h('div', { class: 'note' },
@@ -159,7 +166,7 @@ const forms = {
   create: {
     title: 'Create your account', go: 'Create account', doing: 'Creating your account', other: ['signin', 'I have an account'],
     text: 'Whoever knows the password can open all your computers, so choose one you use nowhere else. If you forget it, any computer that is still signed in can set a new one. Nobody else can, not even this site.',
-    fields: [['name', 'Name, any you like', 'username'], ['password', 'Password, at least 10 characters', 'new-password'], ['again', 'Password again', 'new-password']],
+    fields: [['name', 'Name, any you like', 'username'], ['password', 'Password, at least 10 characters', 'new-password'], ['again', 'Password again', 'new-password'], ['invite', 'Invite link', 'off']],
   },
   password: {
     title: 'Set a new password', go: 'Save', doing: 'Saving',
@@ -175,11 +182,12 @@ function accountForm(kind) {
     // Tells password managers which account the new password is for.
     kind === 'password' && h('input', { type: 'text', autocomplete: 'username', value: data.account.name, hidden: true, readonly: true }),
     f.fields.map(([name, label, fill]) => h('label', {}, label,
-      h('input', { name, type: name === 'name' ? 'text' : 'password', autocomplete: fill, required: true, spellcheck: 'false', autocapitalize: 'none', maxlength: name === 'name' ? 64 : 250 }))),
+      h('input', { name, type: ['name', 'invite'].includes(name) ? 'text' : 'password', autocomplete: fill, required: name !== 'invite', spellcheck: 'false', autocapitalize: 'none', maxlength: name === 'name' ? 64 : 250,
+        value: name === 'invite' && invited ? `${location.origin}/#invite=${invited}` : null }))),
     h('div', { class: 'buttons' }, h('button', {}, f.go)));
   const button = made[kind].querySelector('button');
   button.disabled = !!busy;
-  button.textContent = busy ? `${f.doing}â€¦` : f.go;
+  button.textContent = busy ? `${f.doing}…` : f.go;
   return [refused && h('p', { class: 'trouble', role: 'alert' }, refused), made[kind]];
 }
 
@@ -213,30 +221,55 @@ function yourAccount({ name, reached }) {
       h('button', { class: 'link', onclick: erase }, 'Delete account')));
 }
 
+function otherPeople({ invites }) {
+  if (!invites) link = ''; // used or cancelled
+  const input = link && h('input', { value: link, readonly: true, 'aria-label': 'Invite link', onfocus: e => e.target.select() });
+  const copy = async e => {
+    const b = e.target;
+    input.select();
+    try { await navigator.clipboard.writeText(link); } catch { document.execCommand('copy'); }
+    b.textContent = 'Copied';
+  };
+  const cancel = () => confirm('Cancel all open invites?', 'The links you gave out stop working. Accounts that were already created stay.', 'Cancel invites', async () => { if (await tell('uninvite')) { link = ''; draw(); } });
+  return h('section', {}, h('h2', {}, 'Other people'),
+    h('p', { class: 'lead' }, 'Only people you invite can create an account here. Theirs is separate: they do not see your computers, nor you theirs.'),
+    link && h('div', { class: 'note' }, h('p', {}, 'Send this link to one person.', h('small', {}, 'It works once, for seven days.')), h('div', { class: 'copy' }, input, h('button', { onclick: copy }, 'Copy'))),
+    h('div', { class: 'buttons' },
+      h('button', { class: 'plain', onclick: async () => { const r = await tell('invite'); if (r) { link = `${location.origin}/#invite=${r.invite}`; draw(); } } }, link ? 'Invite somebody else' : 'Invite somebody'),
+      invites > 0 && h('button', { class: 'link', onclick: cancel }, invites === 1 ? 'Cancel the open invite' : `Cancel ${invites} open invites`)));
+}
+
 async function send(kind, form) {
   const [name, password, again] = ['name', 'password', 'again'].map(k => form.get(k));
   if (again != null && password !== again) {
     refused = 'The two passwords are not the same.';
     return draw();
   }
-  if (await tell(kind, kind === 'password' ? password : `${name}\n${password}`)) {
+  const text = form.get('invite')?.trim();
+  const code = text?.match(/(?:^|=)([0-9a-f]{32})$/)?.[1];
+  if (text && !code) {
+    refused = 'That is not an invite link. Copy all of it, up to the end.';
+    return draw();
+  }
+  if (await tell(kind, kind === 'password' ? password : `${name}\n${password}`, code && `&invite=${code}`)) {
+    invited = '';
+    memory.set('invite', '');
     for (const k in made) delete made[k];
     account = 'signin';
     draw();
   }
 }
 
-// Whether it worked.
-async function tell(what, body = '') {
+// The app's answer, or false if it did not work.
+async function tell(what, body = '', more = '') {
   if (busy) return false;
   [busy, refused] = [what, ''];
   draw();
-  let ok = true;
+  let ok = false;
   try {
     // Making a key from the password takes the app a moment, on purpose.
-    await call(`/account?do=${what}`, { method: 'POST', body }, 60000);
+    ok = await call(`/account?do=${what}${more}`, { method: 'POST', body }, 60000);
   } catch (e) {
-    ok = false;
     refused = e instanceof TypeError || e.name === 'TimeoutError' ? 'The app on this computer does not answer.' : e.message;
   }
   busy = '';
@@ -288,6 +321,7 @@ function setup() {
   }
   return h('section', {},
     h('h2', {}, 'All your computers, from any of them'),
+    invited && h('p', { class: 'lead' }, 'You are invited to create an account. Install remote-desktop first.'),
     h('p', { class: 'lead' }, 'Install remote-desktop on each of your Windows and Linux computers and sign in. Any of them can then open the others, from anywhere.'),
     install('Install'),
     h('p', { class: 'lead' }, h('button', { class: 'link', onclick: () => { memory.set('installed', '1'); listen(); shown = ''; draw(); } }, 'Already installed on this computer')));
@@ -299,14 +333,14 @@ function installing() {
     : access === 'denied' && h('p', { class: 'trouble' }, 'Your browser blocks this page from reaching the app. Click the icon left of the address, allow access to apps on this device, then reload.');
   const cancel = h('button', { class: 'link', onclick: () => { step = 'start'; if (!data) memory.set('installed', ''); draw(); } }, 'Back');
   const steps = os === 'windows' ? [
-    item('Open remote-desktop.exe', h('p', {}, 'It is in your browserâ€™s downloads. Windows does not know this app yet: if it says it protected your PC, choose More info, then Run anyway.')),
+    item('Open remote-desktop.exe', h('p', {}, 'It is in your browser’s downloads. Windows does not know this app yet: if it says it protected your PC, choose More info, then Run anyway.')),
     item('Click Install', h('p', {}, 'Windows asks once for permission, so that your other devices can reach this one.')),
     item('Come back here', allow || h('p', {}, 'This page continues by itself.')),
   ] : [
-    item('Open the downloaded file', h('p', {}, 'It is in your browserâ€™s downloads. Your software app opens.')),
+    item('Open the downloaded file', h('p', {}, 'It is in your browser’s downloads. Your software app opens.')),
     item('Click Install', h('p', {}, 'It asks for your password, as for any app.')),
     item('Start it', h('p', {}, 'Your browser asks whether to open remote-desktop: say yes.'), allow, h('div', { class: 'buttons' }, h('a', { class: 'button', href: 'remote-desktop:ready' }, 'Start'))),
-    item('Allow it to be opened', h('p', {}, 'Some desktops ask once: choose the screens, turn on â€œAllow Remote Interactionâ€ if it is there, then click Share.')),
+    item('Allow it to be opened', h('p', {}, 'Some desktops ask once: choose the screens, turn on “Allow Remote Interaction” if it is there, then click Share.')),
   ];
   return h('section', {}, h('h2', {}, os === 'windows' ? 'Three clicks left' : 'Almost there'), h('ol', { class: 'steps' }, steps), h('p', { class: 'waiting' }, 'Waiting for the app on this computer'), cancel);
 }

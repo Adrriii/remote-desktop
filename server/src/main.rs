@@ -6,6 +6,9 @@
 //! It also passes messages between an account's devices, so that they can find a direct way to each
 //! other, and joins two connections (`GET /api/relay`) when there is none. Both are encrypted too.
 //!
+//! The first account made here belongs to the owner. After that an account can only be made with an
+//! invite from the owner, which works once.
+//!
 //! Plain HTTP on 127.0.0.1, for a web server in front that does HTTPS and sets X-Forwarded-For.
 //! Requests are `POST /api/<verb>` with one `key value` pair per line, and so are the answers.
 use anyhow::{Context, Result, ensure};
@@ -26,7 +29,7 @@ const MAX_MESSAGE: usize = 8_000;
 /// Messages waiting for one device.
 const MAX_WAITING: usize = 32;
 /// Connections joined here at the same time, and how fast one, and all together, may be in bytes per
-/// second. Anybody can make an account, and they must not fill this server's own connection.
+/// second. The people invited here must not fill this server's own connection.
 const MAX_RELAYS: usize = 40;
 const MAX_RELAYS_EACH: usize = 4;
 const RELAY_RATE: f64 = 5e6;
@@ -35,6 +38,8 @@ static JOINED: AtomicUsize = AtomicUsize::new(0);
 const MAX_DEVICES: usize = 64;
 const MAX_ACCOUNTS: usize = 20_000;
 const MAX_CONNECTIONS: usize = 800;
+const MAX_INVITES: usize = 50;
+const INVITE_LASTS: Duration = Duration::from_secs(7 * 24 * 3600);
 /// Longest wait for news, below the usual limits of web servers and home routers.
 const MAX_HOLD: u64 = 40;
 /// A device that asked this recently is on. Longer than the pause between two of its requests.
@@ -126,8 +131,11 @@ impl Account {
     }
 
     /// Everything about the devices, and the list itself for one that has an older one.
-    fn news(&self, have: u64) -> String {
+    fn news(&self, have: u64, invites: Option<usize>) -> String {
         let mut t = format!("mark {}\nversion {}\n", self.mark, self.version);
+        if let Some(n) = invites {
+            t += &format!("invites {n}\n");
+        }
         if have < self.version {
             t += &format!("list {}\n", self.list);
         }
@@ -173,6 +181,9 @@ struct Limits {
 
 struct Accounts {
     dir: PathBuf,
+    /// Who may invite others; empty until the first account is made. Stays when that account is
+    /// deleted, so that nobody else can take its place.
+    owner: Mutex<String>,
     all: Mutex<HashMap<String, Account>>,
     changed: Condvar,
     limits: Mutex<Limits>,
@@ -190,6 +201,22 @@ fn write_file(path: &Path, text: &str) -> Result<()> {
     f.sync_all()?;
     fs::rename(tmp, path)?;
     Ok(())
+}
+
+/// The code itself is only in the link; whoever reads the folder cannot use the invites.
+fn invite_file(dir: &Path, code: &str) -> Option<PathBuf> {
+    is_hex(code, 32).then(|| dir.join(format!("{}.invite", hash(code))))
+}
+
+fn make_invite(dir: &Path) -> Result<String> {
+    let code = random()[..32].to_owned();
+    write_file(&invite_file(dir, &code).context("code")?, "")?;
+    Ok(code)
+}
+
+fn is_fresh(invite: &Path) -> bool {
+    // A clock set back does not end them.
+    fs::metadata(invite).and_then(|m| m.modified()).is_ok_and(|t| t.elapsed().map_or(true, |e| e < INVITE_LASTS))
 }
 
 fn say(status: u16, error: &str) -> Answer {
@@ -213,7 +240,13 @@ impl Accounts {
             all.insert(user, a);
         }
         println!("{} accounts", all.len());
-        Ok(Accounts { dir: dir.into(), all: Mutex::new(all), changed: Condvar::new(), limits: Mutex::default(), relays: Mutex::default() })
+        let mut owner = fs::read_to_string(dir.join("owner")).unwrap_or_default().trim().to_owned();
+        // From before there were owners.
+        if owner.is_empty() && all.len() == 1 {
+            owner = all.keys().next().cloned().unwrap_or_default();
+            write_file(&dir.join("owner"), &owner)?;
+        }
+        Ok(Accounts { dir: dir.into(), owner: Mutex::new(owner), all: Mutex::new(all), changed: Condvar::new(), limits: Mutex::default(), relays: Mutex::default() })
     }
 
     fn file(&self, user: &str) -> PathBuf {
@@ -222,6 +255,23 @@ impl Accounts {
     /// Left behind by a deleted account, so that its devices know it was not just lost.
     fn gone(&self, user: &str) -> PathBuf {
         self.dir.join(format!("{user}.deleted"))
+    }
+
+    /// The number of invites that still work. Old ones are thrown away on the way.
+    fn invites(&self) -> Result<usize> {
+        let mut n = 0;
+        for f in fs::read_dir(&self.dir)? {
+            let p = f?.path();
+            if p.extension().is_none_or(|e| e != "invite") {
+                continue;
+            }
+            if is_fresh(&p) {
+                n += 1;
+            } else {
+                let _ = fs::remove_file(p);
+            }
+        }
+        Ok(n)
     }
 
     /// Changes an account on disk first, so that nothing is promised that a restart would undo.
@@ -253,6 +303,13 @@ impl Accounts {
                     return Ok(say(400, "request"));
                 }
                 let mut all = self.all.lock().unwrap();
+                let mut owner = self.owner.lock().unwrap();
+                // The owner may come back after deleting the account.
+                let is_owner = if owner.is_empty() { all.is_empty() } else { *owner == user && !all.contains_key(user) };
+                let invite = invite_file(&self.dir, get("invite"));
+                if !is_owner && !invite.as_ref().is_some_and(|p| is_fresh(p)) {
+                    return Ok(say(403, "invite"));
+                }
                 if all.contains_key(user) {
                     return Ok(say(409, "taken"));
                 }
@@ -272,6 +329,16 @@ impl Accounts {
                     devices: HashMap::from([(device.into(), Device { token: hash(&token), seen: Some(Instant::now()), ..Default::default() })]),
                     mark: 0,
                 };
+                if is_owner {
+                    write_file(&self.dir.join("owner"), user)?;
+                    *owner = user.into();
+                } else if let Some(p) = invite {
+                    // Used up before it counts, so that it never works twice.
+                    fs::remove_file(p)?;
+                    if let Some(a) = all.get_mut(&*owner) {
+                        a.mark += 1;
+                    }
+                }
                 self.change(&mut all, user, a)?;
                 let _ = fs::remove_file(self.gone(user));
                 Ok((200, format!("token {token}\nversion 1\n")))
@@ -310,7 +377,7 @@ impl Accounts {
                 self.change(&mut all, user, a)?;
                 Ok((200, format!("token {token}\nversion {version}\n")))
             }
-            "wait" | "send" | "publish" | "password" | "delete" => self.member(verb, f, user, device, version),
+            "wait" | "send" | "publish" | "password" | "delete" | "invite" | "uninvite" => self.member(verb, f, user, device, version),
             _ => Ok(say(404, "request")),
         }
     }
@@ -327,6 +394,28 @@ impl Accounts {
         }
         let mut a = a.clone();
         match verb {
+            "invite" | "uninvite" => {
+                if *self.owner.lock().unwrap() != user {
+                    return Ok(say(403, "owner"));
+                }
+                let code = if verb == "invite" {
+                    if self.invites()? >= MAX_INVITES {
+                        return Ok(say(429, "invites"));
+                    }
+                    make_invite(&self.dir)?
+                } else {
+                    for f in fs::read_dir(&self.dir)? {
+                        let p = f?.path();
+                        if p.extension().is_some_and(|e| e == "invite") {
+                            fs::remove_file(p)?;
+                        }
+                    }
+                    String::new()
+                };
+                all.entry(user.into()).and_modify(|a| a.mark += 1);
+                self.changed.notify_all();
+                Ok((200, format!("invite {code}\ninvites {}\n", self.invites()?)))
+            }
             "wait" => {
                 drop(all);
                 Ok(self.wait(user, device, get("state"), version, get("mark").parse().unwrap_or(0), Duration::from_secs(get("hold").parse().unwrap_or(0).min(MAX_HOLD))))
@@ -409,7 +498,8 @@ impl Accounts {
         let Some(d) = a.devices.get_mut(device) else { return say(401, "removed") };
         (d.waiting, d.seen) = (d.waiting.saturating_sub(1), Some(Instant::now()));
         let messages: String = std::mem::take(&mut d.inbox).iter().map(|(from, text)| format!("message {from} {text}\n")).collect();
-        (200, a.news(have) + &messages)
+        let invites = (*self.owner.lock().unwrap() == user).then(|| self.invites().unwrap_or(0));
+        (200, a.news(have, invites) + &messages)
     }
 
     /// Tells the others about devices that stopped asking.
@@ -614,7 +704,12 @@ fn serve(l: TcpListener, accounts: Arc<Accounts>) {
 
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    ensure!(args.len() == 2, "usage: remote-desktop-server PORT FOLDER");
+    ensure!(args.len() == 2, "usage: remote-desktop-server PORT FOLDER, or: remote-desktop-server invite FOLDER");
+    // For the server's own keeper, also while the service runs.
+    if args[0] == "invite" {
+        println!("{}", make_invite(args[1].as_ref())?);
+        return Ok(());
+    }
     let accounts = Arc::new(Accounts::open(args[1].as_ref())?);
     let l = TcpListener::bind(("127.0.0.1", args[0].parse()?))?;
     let a = accounts.clone();
@@ -652,7 +747,7 @@ mod tests {
         let made = ask("create", &[("device", &one), ("auth", &auth), ("sealed", "aa"), ("list", "01")]);
         assert_eq!(made.0, 200);
         let t1 = value(&made, "token").to_owned();
-        assert_eq!(ask("create", &[("device", &two), ("auth", &bad), ("sealed", "aa"), ("list", "01")]).0, 409);
+        assert_eq!(ask("create", &[("device", &two), ("auth", &bad), ("sealed", "aa"), ("list", "01")]).0, 403);
         assert_eq!(ask("enter", &[("auth", &bad)]).0, 403);
         assert_eq!(ask("enter", &[]).0, 403);
         assert_eq!(ask("join", &[("auth", &bad), ("device", &two), ("version", "2"), ("list", "02")]).0, 403);
@@ -711,9 +806,58 @@ mod tests {
         let try_it = |from: &str| a.answer("enter", &fields(&[("user", &user), ("auth", &auth)]), from).unwrap().0;
         assert!((0..20).all(|i| try_it(&i.to_string()) == 403));
         assert_eq!(try_it("another place"), 429);
-        let make = |i: u32, from: &str| a.answer("create", &fields(&[("user", &format!("{i:064x}")), ("auth", &auth), ("device", &"1".repeat(32)), ("sealed", "aa"), ("list", "01")]), from).unwrap().0;
+        let make = |i: u32, from: &str| {
+            let code = make_invite(&a.dir).unwrap();
+            a.answer("create", &fields(&[("user", &format!("{i:064x}")), ("auth", &auth), ("device", &"1".repeat(32)), ("sealed", "aa"), ("list", "01"), ("invite", &code)]), from).unwrap().0
+        };
         assert!((0..10).all(|i| make(i, "x") == 200));
         assert_eq!((make(11, "x"), make(11, "y")), (429, 200));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn only_the_owner_lets_people_in() {
+        let (dir, a) = fresh("invite");
+        let auth = "e".repeat(64);
+        let make = |a: &Accounts, who: &str, code: &str| a.answer("create", &fields(&[("user", &who.repeat(64)), ("auth", &auth), ("device", &"1".repeat(32)), ("sealed", "aa"), ("list", "01"), ("invite", code)]), who).unwrap();
+        let ask = |a: &Accounts, verb: &str, who: &str, token: &str| a.answer(verb, &fields(&[("user", &who.repeat(64)), ("device", &"1".repeat(32)), ("token", token)]), who).unwrap();
+        let owner = make(&a, "a", "");
+        let token = value(&owner, "token").to_owned();
+        assert_eq!(owner.0, 200);
+        for code in ["", "x", "../owner", &"0".repeat(32)] {
+            assert_eq!(value(&make(&a, "b", code), "error"), "invite");
+        }
+        // A stranger is not told that a name exists.
+        assert_eq!(value(&make(&a, "a", ""), "error"), "invite");
+        let code = value(&ask(&a, "invite", "a", &token), "invite").to_owned();
+        assert_eq!(ask(&a, "invite", "a", "wrong").0, 401);
+        assert_eq!(value(&ask(&a, "wait", "a", &token), "invites"), "1");
+        // A name that is taken does not use it up; an account does.
+        assert_eq!(value(&make(&a, "a", &code), "error"), "taken");
+        let guest = make(&a, "b", &code);
+        assert_eq!((guest.0, value(&make(&a, "c", &code), "error")), (200, "invite"));
+        assert_eq!(value(&ask(&a, "wait", "a", &token), "invites"), "0");
+        // Guests invite nobody and are not told about invites.
+        let theirs = value(&guest, "token").to_owned();
+        assert_eq!((ask(&a, "invite", "b", &theirs).0, ask(&a, "uninvite", "b", &theirs).0), (403, 403));
+        assert!(!ask(&a, "wait", "b", &theirs).1.contains("invites"));
+        // Taken back, and too old.
+        let code = value(&ask(&a, "invite", "a", &token), "invite").to_owned();
+        assert_eq!(value(&ask(&a, "uninvite", "a", &token), "invites"), "0");
+        assert_eq!(make(&a, "c", &code).0, 403);
+        let code = make_invite(&dir).unwrap();
+        let f = fs::File::options().write(true).open(invite_file(&dir, &code).unwrap()).unwrap();
+        f.set_modified(std::time::SystemTime::now() - INVITE_LASTS - Duration::from_secs(9)).unwrap();
+        drop(f);
+        assert_eq!(make(&a, "c", &code).0, 403);
+        // The owner stays the owner, through a restart and after deleting the account.
+        assert_eq!(ask(&a, "delete", "a", &token).0, 200);
+        assert_eq!(ask(&a, "delete", "b", &theirs).0, 200);
+        let again = Accounts::open(&dir).unwrap();
+        assert_eq!((make(&again, "c", "").0, make(&again, "a", "").0), (403, 200));
+        // A folder from before there were owners.
+        fs::remove_file(dir.join("owner")).unwrap();
+        assert_eq!(*Accounts::open(&dir).unwrap().owner.lock().unwrap(), "a".repeat(64));
         let _ = fs::remove_dir_all(dir);
     }
 

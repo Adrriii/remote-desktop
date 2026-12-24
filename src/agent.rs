@@ -47,7 +47,7 @@ fn devices() -> String {
     let guests: Vec<String> = guests.iter().map(|p| format!("{{\"id\":\"{}\",\"name\":{}}}", net::hex(&p.id), json(&p.name))).collect();
     let viewer = crate::stream::current().map_or("null".into(), |s| format!("\"{}\"", net::hex(&s.id)));
     let name = mine.as_ref().and_then(|a| Some(a.members.iter().find(|m| m.id == me)?.name.clone())).unwrap_or_else(net::my_name);
-    let signed_in = mine.as_ref().map_or("null".into(), |a| format!("{{\"name\":{},\"reached\":{}}}", json(&a.name), account::is_reached()));
+    let signed_in = mine.as_ref().map_or("null".into(), |a| format!("{{\"name\":{},\"reached\":{},\"invites\":{}}}", json(&a.name), account::is_reached(), account::invites().map_or("null".into(), |n| n.to_string())));
     format!(
         "{{\"version\":\"{}\",\"id\":\"{}\",\"account\":{signed_in},\"name\":{},\"sharing\":\"{}\",\"update\":\"{}\",\"adding\":{},\"viewer\":{viewer},\"paired\":[{}],\"devices\":[{}]}}",
         crate::update::VERSION,
@@ -131,10 +131,15 @@ fn answer(request: &str, body: &str, open: &dyn Fn(Option<net::Id>, Option<Strin
             Some(a) if !is_address(&a) => done(Err(anyhow::anyhow!("That is not an address. It looks like 192.168.1.20 or a computer name."))),
             a => done(open(id, a)),
         },
+        ("POST", "/account") if query(path, "do").as_deref() == Some("invite") => match account::invite(false) {
+            Ok(code) => ("200 OK", format!("{{\"invite\":{}}}", json(&code))),
+            Err(e) => done(Err(e)),
+        },
         ("POST", "/account") => done(match query(path, "do").as_deref() {
-            Some("create") => account::create(first_line, second_line),
+            Some("create") => account::create(first_line, second_line, &query(path, "invite").unwrap_or_default()),
             Some("signin") => account::sign_in(first_line, second_line),
             Some("password") => account::set_password(body),
+            Some("uninvite") => account::invite(true).map(drop),
             Some("signout") => account::sign_out(),
             Some("delete") => account::delete(),
             _ => Err(anyhow::anyhow!("not a request")),

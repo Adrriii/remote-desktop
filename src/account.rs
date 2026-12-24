@@ -40,6 +40,8 @@ struct Live {
     on: HashMap<Id, bool>,
     /// When it last answered.
     heard: Option<Instant>,
+    /// Invites that still work, if this is the account that may give them out.
+    invites: Option<u32>,
 }
 
 static ACCOUNT: Mutex<Option<Account>> = Mutex::new(None);
@@ -173,6 +175,10 @@ pub fn is_on(id: &Id) -> bool {
     is_reached() && LIVE.lock().unwrap().as_ref().is_some_and(|l| l.on.get(id) == Some(&true))
 }
 
+pub fn invites() -> Option<u32> {
+    LIVE.lock().unwrap().as_ref().and_then(|l| l.invites)
+}
+
 /// Puts an account, or none, in place of what is there: the file, the pairings, who is connected.
 fn put(new: Option<Account>) -> Result<()> {
     let me = net::my_id()?;
@@ -214,6 +220,9 @@ impl Reply {
             "wrong" => "There is no account with this name and password.",
             "slow" => "Too many attempts. Try again in ten minutes.",
             "taken" => "This name is taken. Choose another one, or sign in if it is yours.",
+            "invite" => "Only people with an invite can create an account here. An invite works once, for seven days. Ask for a new one if yours no longer works.",
+            "invites" => "There are too many open invites. Cancel them first.",
+            "owner" => "Only the owner of this site can invite people.",
             "busy" => "No more accounts can be made right now. Try again in an hour.",
             "full" => "Your account has as many devices as it can hold. Remove one first.",
             "removed" | "deleted" => "This computer was signed out of your account.",
@@ -261,7 +270,7 @@ fn good(password: &str) -> Result<()> {
     Ok(())
 }
 
-pub fn create(name: &str, password: &str) -> Result<()> {
+pub fn create(name: &str, password: &str, invite: &str) -> Result<()> {
     let name = tidy(name)?;
     good(password)?;
     ensure!(!password.to_lowercase().contains(&name), "The password must not contain the name.");
@@ -271,7 +280,7 @@ pub fn create(name: &str, password: &str) -> Result<()> {
     let (private, secret): (Key, Key) = (rand::random(), rand::random());
     let me = Member { id: net::my_id()?, public: PublicKey::from(&StaticSecret::from(private)).to_bytes(), name: net::my_name() };
     let mut a = Account { name, secret, token: String::new(), private, version: 1, members: vec![me.clone()] };
-    let r = ask("create", &[("user", &user(&a.name)), ("device", &net::hex(&me.id)), ("auth", &auth), ("sealed", &seal(&key, "secret", &secret)?), ("list", &a.sealed_list()?)], NOW)?.ok()?;
+    let r = ask("create", &[("user", &user(&a.name)), ("device", &net::hex(&me.id)), ("auth", &auth), ("sealed", &seal(&key, "secret", &secret)?), ("list", &a.sealed_list()?), ("invite", invite)], NOW)?.ok()?;
     a.token = r.get("token").into();
     put(Some(a))?;
     log("account made");
@@ -371,6 +380,17 @@ pub fn set_password(password: &str) -> Result<()> {
     Ok(())
 }
 
+/// A code with which one other person can make an account of their own, or with `cancel` none: then
+/// those given out so far stop working.
+pub fn invite(cancel: bool) -> Result<String> {
+    let (a, user, me) = signed_in()?;
+    let r = ask(if cancel { "uninvite" } else { "invite" }, &[("user", &user), ("device", &me), ("token", &a.token)], NOW)?.ok()?;
+    if let Some(l) = LIVE.lock().unwrap().as_mut() {
+        l.invites = r.get("invites").parse().ok();
+    }
+    Ok(r.get("invite").into())
+}
+
 /// For all devices.
 pub fn delete() -> Result<()> {
     let _one = WORKING.lock().unwrap();
@@ -414,7 +434,7 @@ fn touch(state: &str, mark: u64, hold: Duration) -> Result<u64> {
         bail!("signed out");
     }
     let r = r.ok()?;
-    let mut live = Live { heard: Some(Instant::now()), ..Default::default() };
+    let mut live = Live { heard: Some(Instant::now()), invites: r.get("invites").parse().ok(), ..Default::default() };
     let mut places = Vec::new();
     for l in r.text.lines().filter_map(|l| l.strip_prefix("device ")) {
         let mut p = l.splitn(3, ' ');

@@ -4,7 +4,8 @@ Open and control any of your computers from any other, Windows or Linux, at home
 stays pixel-exact, and on the same network the picture follows within a few milliseconds.
 
 **[Open remote.adri-web.dev](https://remote.adri-web.dev)** on each computer, click Install and sign in to
-your account, once. They then all show up on that page; click one to open it.
+your account, once. They then all show up on that page; click one to open it. An account there takes an invite
+from the site's owner; [your own site](#building) needs none from anybody.
 
 It also works without an account: click "Let a new device in" on the page of one computer, open it from
 the other, and type the PIN it shows. From then on both can open each other.
@@ -99,6 +100,10 @@ it, installed programs accept no more updates.
 `server/` keeps the accounts, one small file each: `remote-desktop-server PORT FOLDER` listens on
 127.0.0.1 for a web server that does HTTPS and passes `/api/` on to it, as in
 [server/apache.conf](server/apache.conf) and [server/remote-desktop.service](server/remote-desktop.service).
+
+The first account made on it is the owner's, so make yours right after starting it. From then on others need
+an invite link, which the owner makes on the page under "Other people". It works once, for seven days.
+`remote-desktop-server invite FOLDER` prints the code for one as well, to put after `/#invite=`.
 
 To host the page yourself, change `SITE` in `src/agent.rs` and `package.py`, and the address in
 `src/ui.rs`, then serve `dist/` over HTTPS.

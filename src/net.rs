@@ -118,7 +118,8 @@ pub fn unhex<const N: usize>(s: &str) -> Option<[u8; N]> {
 
 pub fn write_private(path: &Path, text: &str) -> Result<()> {
     fs::create_dir_all(path.parent().context("no folder")?)?;
-    let tmp = path.with_extension("tmp");
+    // Its own for each writer, as there may be several at once.
+    let tmp = path.with_extension(format!("{:016x}.tmp", rand::random::<u64>()));
     let mut o = fs::OpenOptions::new();
     o.write(true).create(true).truncate(true);
     #[cfg(unix)]
@@ -128,7 +129,7 @@ pub fn write_private(path: &Path, text: &str) -> Result<()> {
     // Losing power right after this must not lose the pairings.
     f.sync_all()?;
     drop(f);
-    fs::rename(tmp, path)?;
+    fs::rename(&tmp, path).inspect_err(|_| drop(fs::remove_file(&tmp)))?;
     Ok(())
 }
 
@@ -142,14 +143,28 @@ fn existing(path: &Path) -> Result<Option<String>> {
 }
 
 pub fn my_id() -> Result<Id> {
-    let path = data_dir().join("id");
+    id_in(&data_dir().join("id"))
+}
+
+fn id_in(path: &Path) -> Result<Id> {
     // Only without a file is this a new computer: another identity would undo every pairing.
-    if let Some(id) = existing(&path)?.and_then(|s| unhex(s.trim())) {
+    if let Some(id) = existing(path)?.and_then(|s| unhex(s.trim())) {
         return Ok(id);
     }
-    let id: Id = rand::random();
-    write_private(&path, &hex(&id))?;
-    Ok(id)
+    // Several parts of the program may get here at the same moment, at its very first start. Only one
+    // can put its file in place; the others take that one.
+    let mine: Id = rand::random();
+    let tmp = path.with_extension(hex(&mine));
+    write_private(&tmp, &hex(&mine))?;
+    let first = fs::hard_link(&tmp, path).is_ok();
+    let theirs = if first { None } else { existing(path)?.and_then(|s| unhex(s.trim())) };
+    if first || theirs.is_some() {
+        let _ = fs::remove_file(&tmp);
+        return Ok(theirs.unwrap_or(mine));
+    }
+    // The file is damaged, or this disk knows no links.
+    fs::rename(tmp, path)?;
+    Ok(mine)
 }
 
 pub fn my_name() -> String {
@@ -836,6 +851,18 @@ mod tests {
         for (a, b) in [("../../etc/passwd", "passwd"), ("C:\\Windows\\x.dll", "x.dll"), ("..", "file_"), ("a:b?.txt", "a_b_.txt"), ("NUL.txt", "file_NUL.txt"), ("été.pdf", "été.pdf"), (".bashrc", "bashrc")] {
             assert_eq!(safe_name(a), b);
         }
+    }
+
+    #[test]
+    fn one_identity_however_many_ask_first() {
+        let dir = std::env::temp_dir().join(format!("rd-id-{}", std::process::id()));
+        for i in 0..50 {
+            let path = dir.join(i.to_string()).join("id");
+            let start = std::sync::Barrier::new(8);
+            let ids: Vec<Id> = std::thread::scope(|s| (0..8).map(|_| s.spawn(|| (start.wait(), id_in(&path).unwrap()).1)).collect::<Vec<_>>().into_iter().map(|t| t.join().unwrap()).collect());
+            assert!(ids.iter().all(|i| *i == ids[0]) && id_in(&path).unwrap() == ids[0]);
+        }
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]

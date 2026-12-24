@@ -174,6 +174,8 @@ def main():
         shutil.copy(ROOT / f"assets/icon-{size}.png", dist)
     (dist / "licences.txt").write_bytes(licences)
     script = (dist / "app.js").read_text("utf-8")
+    if "\u00e2\u20ac" in script or "\u00c3" in script:
+        sys.exit("web/app.js was saved in the wrong encoding")
     mark = "const LATEST = 'dev';"
     assert script.count(mark) == 1
     (dist / "app.js").write_text(script.replace(mark, f"const LATEST = '{VERSION}';"), "utf-8", newline="\n")
