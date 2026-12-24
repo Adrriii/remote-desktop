@@ -4,7 +4,8 @@ Open and control any of your computers from any other, Windows or Linux, on the 
 stays pixel-exact, and the picture follows within a few milliseconds.
 
 **[Open remote.adri-web.dev](https://remote.adri-web.dev)** on each computer and click Install. They
-then all show up on that page; click one to open it. The first time, type the PIN it shows.
+then all show up on that page; click one to open it. The first time, click "Let a new device in" on the
+page of that computer, and type the PIN it shows. From then on both can open each other.
 
 ## What it does
 
@@ -12,8 +13,9 @@ then all show up on that page; click one to open it. The first time, type the PI
   monitors' names.
 - Mouse, keyboard with the other computer's own layout, and system shortcuts such as Alt+Tab in full
   screen.
-- **Free mouse**: the pointer can leave the screen you see for the other computer's other monitors. Its
-  own mouse and keyboard keep working at the same time.
+- **Free mouse**: the pointer crosses from the screen you see to the other computer's other monitors. Its
+  own mouse and keyboard keep working at the same time. In a window, push on past the edge to get out; in
+  full screen, rest at the top edge. It can be switched off in the options.
 - Clipboard text both ways, files both ways, and sound.
 - Nothing stays on top of either screen. In full screen, rest the pointer at the top edge for the tabs.
 - Reconnects by itself, and keeps both computers awake while connected.
@@ -21,7 +23,7 @@ then all show up on that page; click one to open it. The first time, type the PI
 
 | Keys | |
 | --- | --- |
-| Ctrl+Alt | Gets the mouse back when Free mouse is on |
+| Ctrl+Alt | Gets the mouse back here |
 | Ctrl+Alt+Shift+F1 | Options |
 | Ctrl+Alt+Shift+F2 | Next screen |
 | Ctrl+Alt+Shift+F3 | Sound on or off |
@@ -57,8 +59,10 @@ The computers have to be on the same network, or both on Tailscale (use "Connect
 ## How it is protected
 
 - The two computers talk directly, encrypted with the Noise protocol. No server is involved.
-- Pairing uses a PIN that works once (SPAKE2, so listening in does not help to guess it). A paired device
-  has full control until it is removed on the page.
+- A new device can only ask to be paired in the five minutes after somebody clicks "Let a new device in" on
+  this computer's page. At any other time nobody can make a PIN appear.
+- Pairing uses a PIN that works once (SPAKE2, so listening in does not help to guess it). Afterwards both
+  computers can open each other, with full control, until they are removed on the page.
 - Only the local network and Tailscale addresses are answered.
 - The web page talks to the program through `127.0.0.1`, which answers that page only.
 - Updates come from the site and are installed only with a valid signature, and only when they are newer.

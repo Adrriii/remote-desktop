@@ -38,6 +38,7 @@ pub fn run(secs: u64) -> Result<()> {
     // A slow start makes photo areas go out as JPEG first, so the switch to exact pixels is tested.
     stream::START_RATE.store(3_000_000, std::sync::atomic::Ordering::Relaxed);
     let (tx, pins) = mpsc::channel();
+    net::let_in(true);
     std::thread::spawn(move || stream::serve(listener, Door::new(Box::new(Pipe(tx))), Arc::new(host::Pc { control: false })));
 
     let mut child = Command::new(std::env::current_exe()?)

@@ -96,6 +96,7 @@ pub fn previews(dir: &Path) -> Result<()> {
         ("connecting-slow", Stage::Connecting("Office".into(), true), ""),
         ("pin", Stage::Pin("Office".into(), None), "428"),
         ("pin-wrong", Stage::Pin("A computer with a remarkably long name".into(), Some("That PIN was not right. Check it and try again.".into())), ""),
+        ("let-in", Stage::LetIn, ""),
         ("lost", Stage::Lost("Office".into()), ""),
         ("taken", Stage::Taken("Living room".into()), ""),
         ("message", Stage::Message("That computer is showing a protected screen, such as an admin prompt or the lock screen.\nThe picture comes back when that closes.".into()), ""),
@@ -294,6 +295,7 @@ pub fn demo_host(busy: bool) -> Result<()> {
     let l = TcpListener::bind((net::listen_on(), net::host_port()))?;
     std::thread::spawn(net::answer_discovery);
     println!("READY");
+    net::let_in(true);
     stream::serve(l, Door::new(Box::new(Printed)), Arc::new(Demo { busy: AtomicBool::new(busy), ..Default::default() }))
 }
 
@@ -383,13 +385,20 @@ pub fn trial_viewer(address: &str) -> Result<()> {
     use windows::Win32::System::StationsAndDesktops::*;
     use windows::Win32::UI::WindowsAndMessaging::*;
     use windows::core::w;
-    // A window station of its own also has its own clipboard.
-    unsafe { SetProcessWindowStation(CreateWindowStationW(None, 0, 0x1000_0000, None)?)? };
-    let desktop = unsafe { CreateDesktopW(&windows::core::HSTRING::from(format!("remote-desktop-trial-{}", std::process::id())), None, None, DESKTOP_CONTROL_FLAGS(0), 0x1000_0000, None)? };
-    unsafe { SetThreadDesktop(desktop)? };
-    let d = desktop.0 as isize;
+    // The real pointer only exists on the real desktop.
+    let seen = std::env::var_os("REMOTE_DESKTOP_SEEN").is_some();
+    let mut d = 0;
+    if !seen {
+        // A window station of its own also has its own clipboard.
+        unsafe { SetProcessWindowStation(CreateWindowStationW(None, 0, 0x1000_0000, None)?)? };
+        let desktop = unsafe { CreateDesktopW(&windows::core::HSTRING::from(format!("remote-desktop-trial-{}", std::process::id())), None, None, DESKTOP_CONTROL_FLAGS(0), 0x1000_0000, None)? };
+        unsafe { SetThreadDesktop(desktop)? };
+        d = desktop.0 as isize;
+    }
     std::thread::spawn(move || -> Result<()> {
-        unsafe { SetThreadDesktop(HDESK(d as _))? };
+        if !seen {
+            unsafe { SetThreadDesktop(HDESK(d as _))? };
+        }
         let window = || unsafe { FindWindowW(w!("remote-desktop-viewer-address"), None) }.unwrap_or_default();
         while window().is_invalid() {
             std::thread::sleep(Duration::from_millis(20));

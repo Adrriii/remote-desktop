@@ -52,6 +52,8 @@ type Wheels = Vec<(u16, bool, f64)>;
 
 pub struct Desk {
     conn: Conn,
+    /// Hears the free mouse. The connection that holds the pointer would get each movement twice.
+    raw: Conn,
     root: Window,
     root_visual: Visualid,
     win: Window,
@@ -245,6 +247,8 @@ pub fn show(target: Option<net::Id>, address: Option<String>, name: &str) -> Res
     c.create_gc(gc_see_through, sample, &CreateGCAux::new().graphics_exposures(0))?;
     c.free_pixmap(sample)?;
 
+    let (raw, _) = x::connect()?;
+    xinput::xi_query_version(&*raw, 2, 2)?.reply()?;
     let copied: Arc<Mutex<Option<String>>> = Arc::default();
     let clip = Clip::start().inspect_err(|e| eprintln!("clipboard: {e:#}")).ok();
     if let Some(clip) = &clip {
@@ -288,6 +292,7 @@ pub fn show(target: Option<net::Id>, address: Option<String>, name: &str) -> Res
         drag: None,
         titled: String::new(),
         conn: conn.clone(),
+        raw: raw.clone(),
     };
     let mut app = App::new(client.clone(), desk, prefs);
     app.scale = scale;
@@ -311,14 +316,14 @@ pub fn show(target: Option<net::Id>, address: Option<String>, name: &str) -> Res
         if app.events()? {
             continue;
         }
-        let heard = x::wait(&conn, &[bell.as_fd()], app.next_wakeup())?;
+        let heard = x::wait(&conn, &[bell.as_fd(), raw.stream().as_fd()], app.next_wakeup())?;
         if heard[1] {
             let _ = rustix::io::read(&*bell, &mut [0u8; 8]);
         }
         app.repeat_key();
     }
     app.client.send(to_host::RELEASE, &[]);
-    app.desk.unlock();
+    app.desk.unlock(None);
     conn.destroy_window(win)?;
     conn.sync()?;
     std::thread::sleep(Duration::from_millis(50));
@@ -329,6 +334,10 @@ impl App {
     fn events(&mut self) -> Result<bool> {
         let mut any = false;
         while let Some(e) = self.desk.conn.poll_for_event()? {
+            self.event(e)?;
+            any = true;
+        }
+        while let Some(e) = self.desk.raw.poll_for_event()? {
             self.event(e)?;
             any = true;
         }
@@ -791,7 +800,8 @@ impl Desk {
 
     fn raw_motion(&self, on: bool) -> Result<()> {
         let mask = if on { XIEventMask::RAW_MOTION } else { XIEventMask::from(0u32) };
-        xinput::xi_select_events(&*self.conn, self.root, &[xinput::EventMask { deviceid: 1, mask: vec![mask] }])?;
+        xinput::xi_select_events(&*self.raw, self.root, &[xinput::EventMask { deviceid: 1, mask: vec![mask] }])?;
+        self.raw.flush()?;
         Ok(())
     }
 
@@ -817,11 +827,14 @@ impl Desk {
             _ => Lock::Later,
         }
     }
-    pub fn unlock(&mut self) {
+    pub fn unlock(&mut self, at: Option<(f64, f64)>) {
         if let Some((x, y)) = self.free.take() {
             let _ = self.raw_motion(false);
             let _ = xinput::xi_ungrab_device(&*self.conn, CURRENT_TIME, MOUSE);
-            let _ = self.conn.warp_pointer(NONE, self.root, 0, 0, 0, 0, x, y);
+            let _ = match at {
+                Some((x, y)) => self.conn.warp_pointer(NONE, self.win, 0, 0, 0, 0, (x * self.k) as i16, (y * self.k) as i16),
+                None => self.conn.warp_pointer(NONE, self.root, 0, 0, 0, 0, x, y),
+            };
         }
     }
 

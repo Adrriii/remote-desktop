@@ -109,14 +109,14 @@ function overview() {
   const old = !data.sharing;
   const list = data.devices.map(d => device({
     id: d.id, name: d.name, icon: 'screen', on: d.online, tools: d.paired,
-    state: opening === d.id ? 'Opening…' : !d.paired ? 'New. Its screen will show a PIN to type here' : d.online ? 'Online' : 'Offline',
+    state: opening === d.id ? 'Opening…' : !d.paired ? 'New. Click “Let a new device in” on it, then open it here' : d.online ? 'Online' : 'Offline',
     open: () => open(d.id),
   }));
   const viewer = data.paired?.find(p => p.id === data.viewer || p.name === data.viewer);
   const mine = data.viewer ? [`${viewer?.name || 'A device'} is connected`, !old && ['Disconnect', '/disconnect']]
     : { ask: ['Has to be allowed once before other devices can open it', ['Allow', '/share']],
       asks: ['Ready. Its desktop asks for permission each time it is opened'],
-      no: ['Other devices cannot open it: its desktop does not support that. On Wayland, GNOME and KDE Plasma do'] }[data.sharing] || ['Ready to be opened from your other devices'];
+      no: ['Other devices cannot open it: its desktop does not support that. On Wayland, GNOME and KDE Plasma do'] }[data.sharing] || ['Ready to be opened from your paired devices'];
   return [
     !(old && data.host) && h('section', {}, h('h2', {}, 'Remote devices'),
       list.length ? h('ul', { class: 'devices' }, list)
@@ -126,7 +126,11 @@ function overview() {
     data.paired?.length > 0 && h('section', {}, h('h2', {}, 'Can open this device'),
       h('ul', { class: 'devices' }, data.paired.map(p => device({ ...p, icon: 'screen', on: p === viewer, guest: true, state: p === viewer ? 'Connected' : 'Paired' })))),
     h('section', {}, h('h2', {}, 'Add another computer'),
-      h('p', { class: 'lead' }, `Open ${location.host} on it and click Install. It then shows up here, and this one shows up there.`),
+      h('p', { class: 'lead' }, `Open ${location.host} on it and click Install.${data.adding == null ? '' : ' Then let it in here, once.'}`),
+      data.adding === true && h('div', { class: 'note' },
+        h('p', { class: 'waiting' }, h('span', {}, 'Waiting for the new device', h('small', {}, `On it, open ${data.name} from this page and type the PIN that shows up here. Both can then open each other.`))),
+        h('button', { class: 'plain', onclick: () => act('/letin?stop=1') }, 'Cancel')),
+      data.adding === false && data.sharing !== 'no' && h('div', { class: 'buttons' }, h('button', { onclick: () => act('/letin') }, 'Let a new device in')),
       !(old && data.host) && (editing === 'address' ? byAddress() : h('button', { class: 'link', onclick: () => { editing = 'address'; draw(); } }, 'Not in the list? Connect with its address'))),
   ].filter(Boolean);
 }
@@ -191,7 +195,7 @@ function installing() {
     item('Open the downloaded file', h('p', {}, 'It is in your browser’s downloads. Your software app opens.')),
     item('Click Install', h('p', {}, 'It asks for your password, as for any app.')),
     item('Start it', h('p', {}, 'Your browser asks whether to open remote-desktop: say yes.'), allow, h('div', { class: 'buttons' }, h('a', { class: 'button', href: 'remote-desktop:ready' }, 'Start'))),
-    item('Allow it to be opened', h('p', {}, 'Your desktop asks once: choose the screens, turn on “Allow Remote Interaction” if it is there, then click Share.')),
+    item('Allow it to be opened', h('p', {}, 'Some desktops ask once: choose the screens, turn on “Allow Remote Interaction” if it is there, then click Share.')),
   ];
   return h('section', {}, h('h2', {}, os === 'windows' ? 'Three clicks left' : 'Almost there'), h('ol', { class: 'steps' }, steps), h('p', { class: 'waiting' }, 'Waiting for the app on this computer'), cancel);
 }

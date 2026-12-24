@@ -377,7 +377,7 @@ impl App {
             self.cursor_now = Cursor::Unset;
             let mut t = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: self.desk.hwnd, dwHoverTime: 0 };
             // In a test the real pointer is elsewhere, so it would leave at once.
-            if !net::trial() {
+            if !net::trial() || std::env::var_os("REMOTE_DESKTOP_SEEN").is_some() {
                 let _ = unsafe { TrackMouseEvent(&mut t) };
             }
         }
@@ -385,8 +385,9 @@ impl App {
             let mut p = POINT::default();
             let _ = unsafe { GetCursorPos(&mut p) };
             if (p.x, p.y) != (held.x, held.y) {
-                self.moved_by((p.x - held.x) as f64 / self.desk.k, (p.y - held.y) as f64 / self.desk.k);
+                // First, as this movement may be the one that lets the mouse go.
                 let _ = unsafe { SetCursorPos(held.x, held.y) };
+                self.moved_by((p.x - held.x) as f64 / self.desk.k, (p.y - held.y) as f64 / self.desk.k);
             }
         } else {
             self.moved(x / self.desk.k, y / self.desk.k);
@@ -589,20 +590,42 @@ impl Desk {
     }
 
     pub fn lock(&mut self) -> Lock {
-        let (mut r, mut was, mut mid) = (RECT::default(), POINT::default(), POINT::default());
-        unsafe {
-            let _ = GetClientRect(self.hwnd, &mut r);
-            let _ = GetCursorPos(&mut was);
-            (mid.x, mid.y) = (r.right / 2, r.bottom / 2);
-            let _ = ClientToScreen(self.hwnd, &mut mid);
-            let _ = SetCursorPos(mid.x, mid.y);
-        }
-        self.free = Some((was, mid));
+        let mut was = POINT::default();
+        let _ = unsafe { GetCursorPos(&mut was) };
+        self.free = Some((was, was));
+        self.hold();
         Lock::Done
     }
-    pub fn unlock(&mut self) {
-        if let Some((was, _)) = self.free.take() {
-            let _ = unsafe { SetCursorPos(was.x, was.y) };
+
+    /// Keeps the free mouse in the middle of the window, also after the window or the monitors
+    /// changed, and inside it however fast it is moved.
+    fn hold(&mut self) {
+        let Some((was, held)) = self.free else { return };
+        let (mut r, mut from) = (RECT::default(), POINT::default());
+        unsafe {
+            let _ = GetClientRect(self.hwnd, &mut r);
+            let _ = ClientToScreen(self.hwnd, &mut from);
+        }
+        let mid = POINT { x: from.x + r.right / 2, y: from.y + r.bottom / 2 };
+        if (mid.x, mid.y) != (held.x, held.y) || held.x == was.x && held.y == was.y {
+            let all = RECT { left: from.x, top: from.y, right: from.x + r.right, bottom: from.y + r.bottom };
+            unsafe {
+                let _ = SetCursorPos(mid.x, mid.y);
+                let _ = ClipCursor(Some(&all));
+            }
+            self.free = Some((was, mid));
+        }
+    }
+    pub fn unlock(&mut self, at: Option<(f64, f64)>) {
+        if let Some((mut was, _)) = self.free.take() {
+            if let Some((x, y)) = at {
+                was = POINT { x: (x * self.k) as i32, y: (y * self.k) as i32 };
+                let _ = unsafe { ClientToScreen(self.hwnd, &mut was) };
+            }
+            unsafe {
+                let _ = ClipCursor(None);
+                let _ = SetCursorPos(was.x, was.y);
+            }
         }
     }
 
@@ -632,7 +655,7 @@ impl Desk {
 impl Drop for Desk {
     fn drop(&mut self) {
         self.grab_keys(false);
-        self.unlock();
+        self.unlock(None);
     }
 }
 
@@ -740,7 +763,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, m: u32, wp: WPARAM, lp: LPARAM) 
             WM_NCHITTEST => {
                 let mut p = POINT { x: lp.0 as i16 as i32, y: (lp.0 >> 16) as i16 as i32 };
                 let _ = ScreenToClient(hwnd, &mut p);
-                let e = with(|a| a.edge_at(p.x as f64 / a.desk.k, p.y as f64 / a.desk.k)).flatten();
+                let e = with(|a| a.edge_at(p.x as f64 / a.desk.k, p.y as f64 / a.desk.k).filter(|_| a.desk.free.is_none())).flatten();
                 LRESULT(e.map_or(HTCLIENT, edge_code) as isize)
             }
             // Without the -1 Windows draws its old frame over ours.
@@ -752,7 +775,8 @@ unsafe extern "system" fn procedure(hwnd: HWND, m: u32, wp: WPARAM, lp: LPARAM) 
                 step(hwnd);
                 done
             }
-            WM_SIZE | WM_TIMER | MSG_KEYS => {
+            WM_SIZE | WM_MOVE | WM_DISPLAYCHANGE | WM_TIMER | MSG_KEYS => {
+                with(|a| a.desk.hold());
                 step(hwnd);
                 done
             }

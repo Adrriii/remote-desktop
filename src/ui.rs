@@ -394,6 +394,8 @@ pub enum Stage {
     /// Waiting for the PIN: its name, and what went wrong last time.
     Pin(String, Option<String>),
     Pairing,
+    /// Nobody has allowed new devices there yet.
+    LetIn,
     Refused(String),
     Lost(String),
     /// Shown on another device, named here.
@@ -450,8 +452,9 @@ pub fn stage(p: &mut Paint, s: &Stage, typed: &str, t: f32, over_picture: bool, 
         Stage::Finding(true) => ("No device found yet".into(), "Check that it is switched on, that remote-desktop is installed on it, and that both are on the same network. Still searching.".into()),
         Stage::Connecting(name, false) => (p.clip(Face::Bold, 26.0, name, text_width), "Connecting…".into()),
         Stage::Connecting(name, true) => (format!("{} is not answering", p.clip(Face::Bold, 26.0, name, text_width - 180.0)), "Check that it is switched on and that both computers are on the same network. Still trying.".into()),
-        Stage::Pin(name, _) => (format!("Connect to {}", p.clip(Face::Bold, 26.0, name, text_width - 140.0)), "Type the 6-digit PIN shown on its screen.".into()),
+        Stage::Pin(name, _) => (format!("Connect to {}", p.clip(Face::Bold, 26.0, name, text_width - 140.0)), "Type the 6-digit PIN shown on its screen. It is only needed once: after that, both computers can open each other.".into()),
         Stage::Pairing => ("Pairing".into(), "Exchanging keys.".into()),
+        Stage::LetIn => ("Let this device in first".into(), format!("On the computer you want to open, go to {} and click \u{201c}Let a new device in\u{201d}. This continues by itself, and is only needed once.", crate::agent::SITE.trim_start_matches("https://"))),
         Stage::Refused(e) => ("The connection was not accepted".into(), e.clone()),
         Stage::Lost(name) => ("Reconnecting".into(), format!("The connection to {name} was interrupted. It resumes by itself.")),
         Stage::Taken(by) => ("In use on another device".into(), format!("{by} has it open now.")),
@@ -701,7 +704,7 @@ pub fn options(p: &mut Paint, o: &Options, hover: Option<Action>) -> (Hits, f32)
     check(p, &mut hits, &mut y, o.keep_tabs, Action::KeepTabs, "Keep tabs in full screen", "Off gives the picture the whole display. Rest the pointer at the top edge to see the tabs.");
     y += 6.0;
     section(p, &mut y, "Mouse and keyboard");
-    check(p, &mut hits, &mut y, o.free_mouse, Action::FreeMouse, "Free mouse", "The mouse can leave this screen for the other computer's other monitors. Ctrl+Alt brings it back here.");
+    check(p, &mut hits, &mut y, o.free_mouse, Action::FreeMouse, "Free mouse", "The mouse crosses to the other computer's other monitors. Ctrl+Alt brings it back here, and so does resting it at the top edge in full screen.");
     check(p, &mut hits, &mut y, o.system_keys, Action::SystemKeys, "Send system keys", "In full screen, shortcuts such as Alt+Tab go to the other computer.");
     press(p, &mut hits, area(left, y, w - left * 2.0, 36.0), Action::PrintScreen, Icon::Keyboard, "Press Print Screen");
     y += 52.0;
@@ -783,7 +786,7 @@ pub fn panel(p: &mut Paint, s: &Panel, t: f32, hover: Option<Action>) -> Hits {
             p.fill(area(cx - 172.0, 186.0, 344.0, 4.0), 2.0, RAISED, 1.0);
             p.fill(area(cx - 172.0, 186.0, 344.0 * left.clamp(0.02, 1.0), 4.0), 2.0, ACCENT, 1.0);
             p.centered(Face::Regular, 14.0, cx, 222.0, TEXT, "Type this PIN on the other device.");
-            p.centered(Face::Regular, 14.0, cx, 244.0, SOFT, "Not you? Refuse, and nothing is shared.");
+            p.centered(Face::Regular, 14.0, cx, 244.0, SOFT, "Both can then open each other. Not you? Refuse.");
             buttons.push(("Refuse", Action::Close, false));
         }
         Panel::Installing => {
@@ -796,7 +799,7 @@ pub fn panel(p: &mut Paint, s: &Panel, t: f32, hover: Option<Action>) -> Hits {
         _ => {
             let (title, body): (&str, String) = match s {
                 Panel::Install => ("Install remote-desktop", "Open this computer from your other devices, and them from here. It starts when you log in, and only devices you pair with a PIN can connect.".into()),
-                Panel::Installed => ("This computer is ready", "Your devices are listed at remote.adri-web.dev, on each of them. The first time you open one, it shows a PIN.".into()),
+                Panel::Installed => ("This computer is ready", "Your devices are listed at remote.adri-web.dev. To add one, click \u{201c}Let a new device in\u{201d} there.".into()),
                 Panel::Remove => ("Remove remote-desktop?", "Your other devices will no longer be able to open this computer, nor it them.".into()),
                 Panel::Removed => ("remote-desktop is removed", "You can install it again at any time from remote.adri-web.dev.".into()),
                 Panel::Failed(e) => ("That did not work", e.clone()),

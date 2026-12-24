@@ -43,11 +43,12 @@ fn devices() -> String {
     let guests: Vec<String> = guests.iter().map(|p| format!("{{\"id\":\"{}\",\"name\":{}}}", net::hex(&p.id), json(&p.name))).collect();
     let viewer = crate::stream::current().map_or("null".into(), |s| format!("\"{}\"", net::hex(&s.id)));
     format!(
-        "{{\"version\":\"{}\",\"name\":{},\"sharing\":\"{}\",\"update\":\"{}\",\"viewer\":{viewer},\"paired\":[{}],\"devices\":[{}]}}",
+        "{{\"version\":\"{}\",\"name\":{},\"sharing\":\"{}\",\"update\":\"{}\",\"adding\":{},\"viewer\":{viewer},\"paired\":[{}],\"devices\":[{}]}}",
         crate::update::VERSION,
         json(&net::my_name()),
         sharing(),
         crate::update::state(),
+        net::letting_in(),
         guests.join(","),
         rows.join(",")
     )
@@ -116,6 +117,10 @@ fn answer(request: &str, open: &dyn Fn(Option<net::Id>, Option<String>) -> Resul
         }
         ("POST", "/update") => {
             crate::update::soon();
+            done(Ok(()))
+        }
+        ("POST", "/letin") => {
+            net::let_in(query(path, "stop").is_none());
             done(Ok(()))
         }
         ("POST", "/disconnect") => {

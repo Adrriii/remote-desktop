@@ -49,23 +49,26 @@ pub struct Prefs {
     pub full: bool,
     pub fit: bool,
     pub system_keys: bool,
-    pub free_mouse: bool,
+    /// The free mouse is off. Unlike the rest it is named for what is not usual.
+    pub mouse_stays: bool,
     pub keep_tabs: bool,
     pub clipboard: bool,
     pub sound: bool,
-    /// Has been told how to get the tabs in full screen.
+    /// Has been told how to get the tabs in full screen, how to get the mouse back, and how to hand it over.
     pub told: bool,
+    pub told_free: bool,
+    pub told_back: bool,
 }
 
 impl Prefs {
-    fn all(&mut self) -> [(&'static str, &mut bool); 8] {
-        [("full screen", &mut self.full), ("scale to fit", &mut self.fit), ("system keys", &mut self.system_keys), ("free mouse", &mut self.free_mouse), ("keep tabs", &mut self.keep_tabs), ("clipboard", &mut self.clipboard), ("sound", &mut self.sound), ("told", &mut self.told)]
+    fn all(&mut self) -> [(&'static str, &mut bool); 10] {
+        [("full screen", &mut self.full), ("scale to fit", &mut self.fit), ("system keys", &mut self.system_keys), ("mouse stays here", &mut self.mouse_stays), ("keep tabs", &mut self.keep_tabs), ("clipboard", &mut self.clipboard), ("sound", &mut self.sound), ("told", &mut self.told), ("told about the mouse", &mut self.told_free), ("told about handing over", &mut self.told_back)]
     }
     pub fn load() -> Self {
         Self::parse(&std::fs::read_to_string(prefs_file()).unwrap_or_default())
     }
     fn parse(text: &str) -> Self {
-        let mut p = Prefs { full: false, fit: true, system_keys: true, free_mouse: false, keep_tabs: false, clipboard: true, sound: false, told: false };
+        let mut p = Prefs { full: false, fit: true, system_keys: true, mouse_stays: false, keep_tabs: false, clipboard: true, sound: false, told: false, told_free: false, told_back: false };
         for (k, v) in p.all() {
             match text.lines().find_map(|l| l.strip_prefix(k)?.strip_prefix(": ")) {
                 Some("on") => *v = true,
@@ -160,7 +163,8 @@ pub trait Window {
     fn hide_ghost(&mut self);
     fn set_cursor(&mut self, want: Cursor, image: Option<Image>, scale: u32);
     fn lock(&mut self) -> Lock;
-    fn unlock(&mut self);
+    /// Lets go of the mouse, which then is at this place in the window or else where it was before.
+    fn unlock(&mut self, at: Option<(f64, f64)>);
     fn window(&mut self, what: Do);
     fn grab_keys(&mut self, on: bool);
     fn copy(&mut self, text: String);
@@ -172,7 +176,7 @@ macro_rules! is_window {
         crate::viewer::is_window!($t, commit() finish()->anyhow::Result<()> size(a: (i32, i32), b: u32)->anyhow::Result<()> picture(a: usize, b: usize)->anyhow::Result<()>
             place_picture(a: (i32, i32, i32, i32)) present(a: &crate::codec::Frame, b: &[crate::codec::Rect], c: (usize, usize, usize, usize), d: (i32, i32, i32, i32))->bool
             draw_sheet(a: usize, b: crate::ui::Area, c: bool, d: crate::ui::Paint)->anyhow::Result<()> clear_sheet(a: usize) draw_ghost(a: crate::viewer::Image) move_ghost(a: i32, b: i32) hide_ghost()
-            set_cursor(a: crate::viewer::Cursor, b: Option<crate::viewer::Image>, c: u32) lock()->crate::viewer::Lock unlock() window(a: crate::viewer::Do) grab_keys(a: bool) copy(a: String));
+            set_cursor(a: crate::viewer::Cursor, b: Option<crate::viewer::Image>, c: u32) lock()->crate::viewer::Lock unlock(a: Option<(f64, f64)>) window(a: crate::viewer::Do) grab_keys(a: bool) copy(a: String));
     };
     ($t:ty, $($name:ident($($arg:ident: $kind:ty),*) $(-> $out:ty)?)*) => {
         impl crate::viewer::Window for $t {
@@ -191,8 +195,16 @@ pub struct App<D> {
     pub locked: bool,
     /// When it was asked for, until the desktop has answered or the user was told that it did not.
     lock_asked: Option<Instant>,
-    /// The hints about it were shown; once is enough, nothing should keep covering the picture.
-    hinted: (bool, bool),
+    /// It was switched on by hand just now, so a desktop that cannot do it should say so.
+    asked_free: bool,
+    /// When movements last went to the other computer.
+    nudged: Instant,
+    /// Pushing against the edge of the other desktop: since when, how far, and the last time.
+    push: Option<(Instant, f64, Instant)>,
+    /// The mouse was let go at an edge and is not taken again right away.
+    let_go: Option<Instant>,
+    /// The other computer's pointer on the picture, in its pixels, when it is on it.
+    there: Option<(i32, i32)>,
     /// Ctrl+Alt gave the mouse back; a click on the picture hands it over again.
     mouse_here: bool,
     /// Ctrl+Alt is down and nothing else was pressed since.
@@ -346,7 +358,11 @@ impl<D: Window> App<D> {
             lock_on: false,
             locked: false,
             lock_asked: None,
-            hinted: (false, false),
+            asked_free: false,
+            nudged: now,
+            push: None,
+            let_go: None,
+            there: None,
             mouse_here: false,
             armed: false,
             nudge: (0.0, 0.0),
@@ -491,6 +507,9 @@ impl<D: Window> App<D> {
         }
         if std::mem::take(&mut v.pointer_new) {
             let (on, x, y) = v.pointer;
+            // The position is where the image starts.
+            let hot = self.shape.as_ref().map_or((0, 0), |s| (s.2, s.3));
+            self.there = on.then_some((x + hot.0, y + hot.1));
             if on && self.locked {
                 self.follow(x as f64 / v.frame.w as f64, y as f64 / v.frame.h as f64);
             }
@@ -551,9 +570,14 @@ impl<D: Window> App<D> {
         let now = Instant::now();
         let y = self.mouse.1;
         let hidden = self.fullscreen && self.live() && !self.controls;
-        let rests = hidden && self.inside && !self.locked && self.pressed == 0 && y < 2.0 && !self.prefs.keep_tabs;
+        // The free mouse rests there when the other pointer does, moved from here and not over there.
+        let at_edge = if self.locked { self.there.is_some_and(|t| t.1 <= 1) && (self.edge_since.is_some() || self.nudged.elapsed() < Duration::from_millis(400)) } else { y < 2.0 };
+        let rests = hidden && self.inside && self.pressed == 0 && at_edge && !self.prefs.keep_tabs;
         self.edge_since = rests.then(|| self.edge_since.unwrap_or(now));
         if self.edge_since.is_some_and(|t| now - t > Duration::from_millis(350)) {
+            if self.locked {
+                self.let_go_at(self.here().map(|(x, _)| (x, 10.0)));
+            }
             (self.controls, self.edge_since, self.away_since) = (true, None, None);
         }
         if self.controls {
@@ -645,7 +669,7 @@ impl<D: Window> App<D> {
                     full: self.fullscreen,
                     fit: p.fit,
                     system_keys: p.system_keys,
-                    free_mouse: p.free_mouse,
+                    free_mouse: !p.mouse_stays,
                     keep_tabs: p.keep_tabs,
                     clipboard: p.clipboard,
                     sound: p.sound,
@@ -815,12 +839,14 @@ impl<D: Window> App<D> {
 
     /// Hands the mouse to the other computer or takes it back, as the option and the situation ask.
     fn update_lock(&mut self) {
-        let want = self.prefs.free_mouse && self.live() && !self.mouse_here && !self.options_open && self.focus && self.inside && (self.lock_on || !self.over_interface() && self.edge().is_none());
+        let want = !self.prefs.mouse_stays && self.live() && !self.mouse_here && self.let_go.is_none_or(|t| t.elapsed() > Duration::from_millis(400)) && !self.options_open && self.focus && self.inside && (self.lock_on || !self.over_interface() && self.edge().is_none());
         if want && !self.lock_on {
             match self.desk.lock() {
                 Lock::Unsupported => {
-                    self.prefs.free_mouse = false;
-                    self.say("This desktop does not support the free mouse", 4);
+                    self.prefs.mouse_stays = true;
+                    if self.asked_free {
+                        self.say("This desktop does not support the free mouse", 4);
+                    }
                 }
                 Lock::Later => {}
                 Lock::Asked => (self.lock_on, self.lock_asked) = (true, Some(Instant::now())),
@@ -831,17 +857,71 @@ impl<D: Window> App<D> {
             }
         } else if want && self.lock_asked.is_some_and(|t| t.elapsed() > Duration::from_millis(1500)) {
             self.lock_asked = None;
-            self.say("This desktop does not let the mouse go free", 4);
+            if self.asked_free {
+                self.say("This desktop does not let the mouse go free", 4);
+            }
         } else if !want && self.lock_on {
             self.end_lock();
         }
     }
 
     pub fn end_lock(&mut self) {
+        self.unlock_at(if self.locked { self.here() } else { None });
+    }
+
+    /// The mouse is this desktop's again, and goes on from where the other pointer was.
+    fn unlock_at(&mut self, at: Option<(f64, f64)>) {
         if std::mem::take(&mut self.lock_on) {
-            self.desk.unlock();
+            self.desk.unlock(at);
+            if let Some(at) = at {
+                self.mouse = at;
+            }
         }
-        (self.locked, self.lock_asked, self.nudge) = (false, None, (0.0, 0.0));
+        (self.locked, self.lock_asked, self.nudge, self.push) = (false, None, (0.0, 0.0), None);
+    }
+
+    fn let_go_at(&mut self, at: Option<(f64, f64)>) {
+        self.unlock_at(at);
+        self.let_go = Some(Instant::now());
+    }
+
+    /// Where the other computer's pointer is in this window.
+    fn here(&self) -> Option<(f64, f64)> {
+        let ((x, y), k) = (self.there?, self.ratio());
+        let on = |v: i32, first: usize, start: i32, len: i32| start as f64 + ((v as f64 - first as f64) * k).clamp(0.0, len as f64 - 1.0);
+        Some((on(x, self.crop.0, self.shown.0, self.shown.2), on(y, self.crop.1, self.shown.1, self.shown.3)))
+    }
+
+    /// In a window, pushing on where the other desktop ends leaves the picture, for the taskbar or
+    /// another monitor. Full screen keeps the mouse, and its top edge has the tabs.
+    fn push_out(&mut self, dx: f64, dy: f64) {
+        let now = Instant::now();
+        let (Some((x, y)), Some((w, h))) = (self.there, self.picture) else {
+            self.push = None;
+            return;
+        };
+        let (w, h) = (w as i32, h as i32);
+        let out = if y <= 0 && dy < 0.0 {
+            Some((-dy, (0.0, -8.0)))
+        } else if x <= 0 && dx < 0.0 {
+            Some((-dx, (-f64::INFINITY, 0.0)))
+        } else if x >= w - 1 && dx > 0.0 {
+            Some((dx, (f64::INFINITY, 0.0)))
+        } else if y >= h - 1 && dy > 0.0 {
+            Some((dy, (0.0, f64::INFINITY)))
+        } else {
+            None
+        };
+        let Some((by, to)) = out.filter(|_| self.pressed == 0 && (!self.fullscreen || self.prefs.keep_tabs && y <= 0)) else {
+            self.push = None;
+            return;
+        };
+        let (since, far, _) = self.push.filter(|p| now - p.2 < Duration::from_millis(250)).unwrap_or((now, 0.0, now));
+        self.push = Some((since, far + by, now));
+        if far + by > 60.0 && now - since > Duration::from_millis(200) {
+            let at = self.here().map(|(x, y)| ((x + to.0).clamp(2.0, self.window.0 as f64 - 3.0), (y + to.1).clamp(2.0, self.window.1 as f64 - 3.0)));
+            self.let_go_at(at);
+        }
     }
 
     /// The desktop lets go of the pointer: from here on its movements count, not its place.
@@ -849,7 +929,8 @@ impl<D: Window> App<D> {
         (self.locked, self.lock_asked) = (true, None);
         self.controls = false;
         self.nudge = (0.0, 0.0);
-        if !std::mem::replace(&mut self.hinted.0, true) {
+        if !std::mem::replace(&mut self.prefs.told_free, true) {
+            self.save_prefs();
             self.say("Ctrl+Alt brings the mouse back here", 3);
         }
     }
@@ -859,6 +940,8 @@ impl<D: Window> App<D> {
         if self.locked {
             let k = self.ratio().max(0.01);
             self.nudge = (self.nudge.0 + dx / k, self.nudge.1 + dy / k);
+            self.nudged = Instant::now();
+            self.push_out(dx, dy);
         }
     }
 
@@ -1027,7 +1110,8 @@ impl<D: Window> App<D> {
                 self.save_prefs();
             }
             Action::FreeMouse => {
-                self.prefs.free_mouse = !self.prefs.free_mouse;
+                self.prefs.mouse_stays = !self.prefs.mouse_stays;
+                self.asked_free = true;
                 self.mouse_here = false;
                 self.save_prefs();
             }
@@ -1105,7 +1189,8 @@ impl<D: Window> App<D> {
             self.mouse_here = true;
             self.controls = self.fullscreen;
             self.controls_until = Instant::now() + Duration::from_secs(3);
-            if !std::mem::replace(&mut self.hinted.1, true) {
+            if !std::mem::replace(&mut self.prefs.told_back, true) {
+                self.save_prefs();
                 self.say("Click the picture to hand the mouse over again", 3);
             }
         }
@@ -1135,7 +1220,7 @@ impl<D: Window> App<D> {
             }
             // Keys meant for the other computer may still arrive just after the screen was taken over.
             28 | 96 if self.stage_since.elapsed() > Duration::from_secs(1) => self.act(Action::Go),
-            1 if matches!(self.stage, Stage::Finding(_) | Stage::Connecting(..) | Stage::Pin(..) | Stage::Pairing | Stage::Refused(_)) => self.closed = true,
+            1 if matches!(self.stage, Stage::Finding(_) | Stage::Connecting(..) | Stage::Pin(..) | Stage::Pairing | Stage::LetIn | Stage::Refused(_)) => self.closed = true,
             // Keys that give a dot on common layouts.
             39 | 51 | 52 | 83 if max == 15 && self.typed.len() < max => self.typed.push('.'),
             _ => {

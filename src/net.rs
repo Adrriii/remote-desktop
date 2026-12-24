@@ -123,14 +123,28 @@ pub fn write_private(path: &Path, text: &str) -> Result<()> {
     o.write(true).create(true).truncate(true);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
-    o.open(&tmp)?.write_all(text.as_bytes())?;
+    let mut f = o.open(&tmp)?;
+    f.write_all(text.as_bytes())?;
+    // Losing power right after this must not lose the pairings.
+    f.sync_all()?;
+    drop(f);
     fs::rename(tmp, path)?;
     Ok(())
 }
 
+/// The file's text, or nothing if there is no such file. Not being able to read it is an error.
+fn existing(path: &Path) -> Result<Option<String>> {
+    match fs::read_to_string(path) {
+        Ok(t) => Ok(Some(t)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e).with_context(|| path.display().to_string()),
+    }
+}
+
 pub fn my_id() -> Result<Id> {
     let path = data_dir().join("id");
-    if let Some(id) = fs::read_to_string(&path).ok().and_then(|s| unhex(s.trim())) {
+    // Only without a file is this a new computer: another identity would undo every pairing.
+    if let Some(id) = existing(&path)?.and_then(|s| unhex(s.trim())) {
         return Ok(id);
     }
     let id: Id = rand::random();
@@ -157,13 +171,19 @@ pub struct Peer {
 }
 
 pub fn peers() -> Vec<Peer> {
-    let text = fs::read_to_string(data_dir().join("peers")).unwrap_or_default();
-    text.lines()
+    read_peers().unwrap_or_default()
+}
+
+/// For changing the list: one that cannot be read must not be replaced by an empty one.
+fn read_peers() -> Result<Vec<Peer>> {
+    let text = existing(&data_dir().join("peers"))?.unwrap_or_default();
+    Ok(text
+        .lines()
         .filter_map(|l| {
             let mut p = l.splitn(4, ' ');
             Some(Peer { id: unhex(p.next()?)?, key: unhex(p.next()?)?, addr: p.next()?.into(), name: p.next()?.into() })
         })
-        .collect()
+        .collect())
 }
 
 impl Peer {
@@ -183,10 +203,10 @@ pub fn guests() -> Vec<Peer> {
     peers().into_iter().filter(Peer::is_guest).collect()
 }
 
-/// Each direction is paired on its own, so two computers may be here twice.
+/// A computer is here twice when it can be opened from here and may open this one.
 pub fn save_peer(peer: Peer) -> Result<()> {
     let _one = CHANGING.lock().unwrap();
-    let mut all = peers();
+    let mut all = read_peers()?;
     all.retain(|p| p.id != peer.id || p.is_guest() != peer.is_guest());
     all.insert(0, peer);
     let text: String = all.iter().map(line).collect();
@@ -195,17 +215,34 @@ pub fn save_peer(peer: Peer) -> Result<()> {
 
 static CHANGING: Mutex<()> = Mutex::new(());
 
+/// Until when a new device may ask for a PIN. Otherwise nobody can make a window appear here.
+static LETTING_IN: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// Lets one new device in within the next five minutes, or stops that.
+pub fn let_in(on: bool) {
+    *LETTING_IN.lock().unwrap() = on.then(|| Instant::now() + Duration::from_secs(300));
+}
+pub fn letting_in() -> bool {
+    LETTING_IN.lock().unwrap().is_some_and(|t| t > Instant::now())
+}
+
+/// Both sides save both directions, so one PIN is enough for the two computers.
+fn save_both(id: Id, key: Key, addr: String, name: String) -> Result<()> {
+    save_peer(Peer { id, key, addr: "-".into(), name: name.clone() })?;
+    save_peer(Peer { id, key, addr, name })
+}
+
 /// Gives a paired computer another name on this one.
 pub fn rename_peer(id: &Id, name: &str) -> Result<()> {
     let _one = CHANGING.lock().unwrap();
-    let mut all = peers();
+    let mut all = read_peers()?;
     all.iter_mut().filter(|p| p.id == *id).for_each(|p| p.name = clean_name(name.as_bytes()));
     write_private(&data_dir().join("peers"), &all.iter().map(line).collect::<String>())
 }
 
 pub fn forget_peer(id: &Id, guest: bool) -> Result<()> {
     let _one = CHANGING.lock().unwrap();
-    let text: String = peers().iter().filter(|p| p.id != *id || p.is_guest() != guest).map(line).collect();
+    let text: String = read_peers()?.iter().filter(|p| p.id != *id || p.is_guest() != guest).map(line).collect();
     write_private(&data_dir().join("peers"), &text)
 }
 
@@ -369,14 +406,17 @@ pub fn connect(addr: SocketAddr, mode: u8, key: &Key) -> Result<Dialed> {
     Ok(Dialed::Up(tx, rx, s))
 }
 
-/// Asks the host to show a PIN. The returned stream waits for `finish_pairing`.
-pub fn ask_pairing(addr: SocketAddr) -> Result<(TcpStream, String)> {
+/// Asks the host to show a PIN. The returned stream waits for `finish_pairing`; nothing is returned
+/// when nobody is letting new devices in there.
+pub fn ask_pairing(addr: SocketAddr) -> Result<Option<(TcpStream, String)>> {
     let mut s = dial(addr)?;
     s.write_all(&prologue(PAIR, &my_id()?))?;
     write_block(&mut s, my_name().as_bytes())?;
-    ensure!(read_byte(&mut s)? == 1, "It is not accepting new devices right now");
+    if read_byte(&mut s)? != 1 {
+        return Ok(None);
+    }
     let name = clean_name(&read_block(&mut s)?);
-    Ok((s, name))
+    Ok(Some((s, name)))
 }
 
 pub fn finish_pairing(mut s: TcpStream, pin: &str) -> Result<Peer> {
@@ -391,7 +431,7 @@ pub fn finish_pairing(mut s: TcpStream, pin: &str) -> Result<Peer> {
     let (_, m) = rx.recv()?;
     ensure!(m.len() >= 48, "bad pairing answer");
     let peer = Peer { id: m[..16].try_into()?, key: m[16..48].try_into()?, addr: addr.to_string(), name: clean_name(&m[48..]) };
-    save_peer(peer.clone())?;
+    save_both(peer.id, peer.key, peer.addr.clone(), peer.name.clone())?;
     tx.send(both::PING, &[])?;
     // The other side hangs up once it has saved this too. Connecting earlier would ask for a PIN again.
     s.set_read_timeout(Some(Duration::from_secs(4)))?;
@@ -529,10 +569,16 @@ impl Door {
     fn pair(&self, s: &mut TcpStream, id: Id) -> Result<()> {
         let name = clean_name(&read_block(s)?);
         let from = s.peer_addr()?.ip();
+        let known = self.pending.lock().unwrap().as_ref().is_some_and(|p| p.id == id && p.until > Instant::now());
+        if !letting_in() && !known {
+            s.write_all(&[0])?;
+            return Ok(());
+        }
         let pin = {
             let mut p = self.pending.lock().unwrap();
             if p.as_ref().is_some_and(|p| self.dialog.refused() || p.until < Instant::now()) {
                 if self.dialog.refused() {
+                    let_in(false);
                     *self.quiet_until.lock().unwrap() = Instant::now() + Duration::from_secs(30);
                 }
                 self.dialog.hide();
@@ -562,7 +608,9 @@ impl Door {
             ensure!(!self.dialog.refused(), "refused");
             q.tries += 1;
             if q.tries >= 3 {
+                // No new PIN by itself, or a program could go on guessing.
                 *p = None;
+                let_in(false);
             }
         }
         let (state, msg) = Spake2::<Ed25519Group>::start_b(&Password::new(&pin), &Identity::new(&id), &Identity::new(b"host"));
@@ -576,7 +624,8 @@ impl Door {
         let new: Key = rand::random();
         tx.send(both::PING, &[&my_id()?[..], &new, my_name().as_bytes()].concat())?;
         rx.recv()?;
-        save_peer(Peer { id, key: new, addr: "-".into(), name })?;
+        save_both(id, new, SocketAddr::new(from, PORT).to_string(), name)?;
+        let_in(false);
         *self.pending.lock().unwrap() = None;
         self.dialog.hide();
         Ok(())

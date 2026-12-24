@@ -248,9 +248,12 @@ impl Client {
 
     fn pair(&self, addr: SocketAddr, wrong: &mut Option<String>) -> Result<()> {
         let (s, name) = match net::ask_pairing(addr) {
-            Ok(s) => s,
-            Err(e) => {
-                self.show(Stage::Refused(format!("{e}. Trying again in a moment.")));
+            Ok(Some(s)) => s,
+            r => {
+                self.show(match r {
+                    Err(e) => Stage::Refused(format!("{e}. Trying again in a moment.")),
+                    _ => Stage::LetIn,
+                });
                 std::thread::sleep(Duration::from_secs(3));
                 return Ok(());
             }

@@ -415,8 +415,12 @@ impl Desk {
         self.surface.commit();
         Lock::Asked
     }
-    pub fn unlock(&mut self) {
+    pub fn unlock(&mut self, at: Option<(f64, f64)>) {
         if let Some((lock, relative)) = self.lock.take() {
+            if let Some((x, y)) = at {
+                lock.set_cursor_position_hint(x, y);
+                self.surface.commit();
+            }
             lock.destroy();
             relative.destroy();
             self.surface.commit();
