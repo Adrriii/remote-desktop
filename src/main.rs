@@ -4,6 +4,7 @@
 mod account;
 mod agent;
 mod client;
+mod far;
 mod codec;
 mod net;
 mod stream;

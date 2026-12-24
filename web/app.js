@@ -118,7 +118,7 @@ function overview() {
   if (signedOut && !alone) return [signIn(), h('p', { class: 'lead' }, h('button', { class: 'link', onclick: () => { memory.set('alone', '1'); draw(); } }, 'Use it without an account'))];
   const list = data.devices.filter(d => !member || d.paired).map(d => device({
     id: d.id, name: d.name, icon: 'screen', on: d.online, tools: d.paired,
-    state: opening === d.id ? 'Openingâ€¦' : d.away ? 'Online, but not reachable from this network' : !d.paired ? 'New. Click â€œLet a new device inâ€ on it, then open it here' : d.online ? 'Online' : 'Offline',
+    state: opening === d.id ? 'Openingâ€¦' : !d.paired ? 'New. Click â€œLet a new device inâ€ on it, then open it here' : d.online ? 'Online' : 'Offline',
     open: () => open(d.id),
   }));
   const viewer = data.paired?.find(p => p.id === data.viewer || p.name === data.viewer);
@@ -130,7 +130,7 @@ function overview() {
     signedOut && signIn(),
     !(old && data.host) && h('section', {}, h('h2', {}, 'Remote devices'),
       list.length ? h('ul', { class: 'devices' }, list)
-        : h('p', { class: 'lead' }, member ? 'No other computer yet. Each one appears here once you sign in on it.' : 'No other computer found on this network yet. They appear here by themselves once remote-desktop is installed on them.')),
+        : h('p', { class: 'lead' }, member ? 'No other computer yet. Each one appears here once you sign in on it.' : 'No other computer found on this network yet. They appear here by themselves once remote-desktop is installed on them. To reach them from anywhere, sign in.')),
     !(old && !data.host) && h('section', {}, h('h2', {}, 'This device'),
       h('ul', { class: 'devices' }, device({ id: data.id || 'me', name: data.name, icon: 'screen', on: !['ask', 'no'].includes(data.sharing), tools: member ? 'rename' : false, state: mine[0], action: mine[1] }))),
     data.paired?.length > 0 && h('section', {}, h('h2', {}, 'Can open this device'),
@@ -288,7 +288,7 @@ function setup() {
   }
   return h('section', {},
     h('h2', {}, 'All your computers, from any of them'),
-    h('p', { class: 'lead' }, 'Install remote-desktop on each of your Windows and Linux computers and sign in. Any of them can then open the others. They need to be on the same network.'),
+    h('p', { class: 'lead' }, 'Install remote-desktop on each of your Windows and Linux computers and sign in. Any of them can then open the others, from anywhere.'),
     install('Install'),
     h('p', { class: 'lead' }, h('button', { class: 'link', onclick: () => { memory.set('installed', '1'); listen(); shown = ''; draw(); } }, 'Already installed on this computer')));
 }

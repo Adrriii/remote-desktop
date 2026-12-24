@@ -449,9 +449,9 @@ pub fn stage(p: &mut Paint, s: &Stage, typed: &str, t: f32, over_picture: bool, 
     let text_width = (w - 48.0).min(460.0);
     let (title, body): (String, String) = match s {
         Stage::Finding(false) => ("Looking for your devices".into(), "Searching your network for remote-desktop.".into()),
-        Stage::Finding(true) => ("No device found yet".into(), "Check that it is switched on, that remote-desktop is installed on it, and that both are on the same network. Still searching.".into()),
+        Stage::Finding(true) => ("No device found yet".into(), "Check that it is switched on and that remote-desktop is installed on it. On another network, both have to be signed in to your account. Still searching.".into()),
         Stage::Connecting(name, false) => (p.clip(Face::Bold, 26.0, name, text_width), "Connecting…".into()),
-        Stage::Connecting(name, true) => (format!("{} is not answering", p.clip(Face::Bold, 26.0, name, text_width - 180.0)), "Check that it is switched on and that both computers are on the same network. Still trying.".into()),
+        Stage::Connecting(name, true) => (format!("{} is not answering", p.clip(Face::Bold, 26.0, name, text_width - 180.0)), "Check that it is switched on, awake and connected to the internet. Still trying.".into()),
         Stage::Pin(name, _) => (format!("Connect to {}", p.clip(Face::Bold, 26.0, name, text_width - 140.0)), "Type the 6-digit PIN shown on its screen. It is only needed once: after that, both computers can open each other.".into()),
         Stage::Pairing => ("Pairing".into(), "Exchanging keys.".into()),
         Stage::LetIn => ("Let this device in first".into(), format!("On the computer you want to open, go to {} and click \u{201c}Let a new device in\u{201d}. This continues by itself, and is only needed once.", crate::agent::SITE.trim_start_matches("https://"))),

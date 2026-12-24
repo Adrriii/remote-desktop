@@ -1,6 +1,6 @@
 //! Tiny local endpoint for the web page: lists the devices and opens them.
 //! Bound to 127.0.0.1 and answers only pages from SITE, so other websites can use neither.
-use crate::{account, net};
+use crate::{account, far, net};
 use anyhow::Result;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -40,8 +40,8 @@ fn devices() -> String {
     let is_member = |id: &net::Id| mine.as_ref().is_some_and(|a| a.members.iter().any(|m| m.id == *id));
     guests.retain(|p| !is_member(&p.id));
     let found = net::discover(Duration::from_millis(300)).unwrap_or_default();
-    // "away": it is on, but there is no way to it from here.
-    let row = |id: &net::Id, name: &str, paired: bool, on: bool| format!("{{\"id\":\"{}\",\"name\":{},\"paired\":{paired},\"online\":{on},\"member\":{},\"away\":{}}}", net::hex(id), json(name), is_member(id), !on && account::is_on(id));
+    // Those on another network are reached through `far`.
+    let row = |id: &net::Id, name: &str, paired: bool, on: bool| format!("{{\"id\":\"{}\",\"name\":{},\"paired\":{paired},\"online\":{},\"member\":{}}}", net::hex(id), json(name), on || account::is_on(id), is_member(id));
     let mut rows: Vec<String> = peers.iter().map(|p| row(&p.id, &p.name, true, crate::client::online(p, &found))).collect();
     rows.extend(found.iter().filter(|(id, ..)| !peers.iter().any(|p| p.id == *id)).map(|(id, name, _)| row(id, name, false, true)));
     let guests: Vec<String> = guests.iter().map(|p| format!("{{\"id\":\"{}\",\"name\":{}}}", net::hex(&p.id), json(&p.name))).collect();
@@ -63,8 +63,23 @@ fn devices() -> String {
 
 /// Asks the app that runs in the background on this computer, as the page would.
 pub fn ask(line: &str) -> Result<String> {
+    ask_patiently(line, Duration::from_secs(5))
+}
+
+/// Opens a way to a device on another network: a port on this computer, and whether it goes through
+/// the server.
+pub fn way(to: &net::Id) -> Result<(u16, bool)> {
+    let t = ask_patiently(&format!("POST /way?id={}", net::hex(to)), Duration::from_secs(40))?;
+    let part = |k: &str| t.split_once(k).map(|(_, r)| r.trim_end_matches('}'));
+    match part("\"port\":") {
+        Some(p) => Ok((p.split(',').next().unwrap_or("").parse()?, t.contains("\"relayed\":true"))),
+        None => Err(anyhow::anyhow!("{}", part("\"error\":").unwrap_or("no answer").trim_matches('"'))),
+    }
+}
+
+fn ask_patiently(line: &str, patience: Duration) -> Result<String> {
     let mut s = TcpStream::connect_timeout(&([127, 0, 0, 1], port()).into(), Duration::from_millis(500))?;
-    s.set_read_timeout(Some(Duration::from_secs(5)))?;
+    s.set_read_timeout(Some(patience))?;
     write!(s, "{line} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nOrigin: {SITE}\r\n\r\n", port())?;
     let mut t = String::new();
     s.read_to_string(&mut t)?;
@@ -134,6 +149,10 @@ fn answer(request: &str, body: &str, open: &dyn Fn(Option<net::Id>, Option<Strin
             }
             done(net::forget_peer(&id.unwrap_or_default(), guest))
         }
+        ("POST", "/way") if id.as_ref().is_some_and(account::is_member) => match far::open(&id.unwrap_or_default()) {
+            Ok((port, relayed)) => ("200 OK", format!("{{\"port\":{port},\"relayed\":{relayed}}}")),
+            Err(e) => done(Err(e)),
+        },
         ("POST", "/update") => {
             crate::update::soon();
             done(Ok(()))

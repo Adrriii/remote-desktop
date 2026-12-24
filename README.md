@@ -1,7 +1,7 @@
 # remote-desktop
 
-Open and control any of your computers from any other, Windows or Linux, on the same network. Text
-stays pixel-exact, and the picture follows within a few milliseconds.
+Open and control any of your computers from any other, Windows or Linux, at home or from anywhere. Text
+stays pixel-exact, and on the same network the picture follows within a few milliseconds.
 
 **[Open remote.adri-web.dev](https://remote.adri-web.dev)** on each computer, click Install and sign in to
 your account, once. They then all show up on that page; click one to open it.
@@ -45,14 +45,17 @@ Nobody has to know which of the two a Linux desktop uses; the program finds out.
 GNOME 46, Xfce and Openbox with X11, and on GNOME 46 and Sway with Wayland. Being opened on KDE Plasma with
 Wayland uses the same interface as on GNOME but has not been tried yet.
 
-The computers have to be on the same network, or both on Tailscale (use "Connect with its address").
+Computers in the same account reach each other from any network, with nothing to set up on the router. The
+connection is direct wherever the networks allow it. Some company, hotel and mobile networks do not; it then
+goes through the server, still encrypted between the two computers but slower, and a message says so.
+Without an account they have to be on the same network, or both on Tailscale (use "Connect with its
+address").
 
 ## What it cannot do yet
 
 - Show a computer before somebody has signed in, its lock screen or administrator prompts, or send
   Ctrl+Alt+Del.
 - Wake a computer that sleeps.
-- Reach a computer from another network without Tailscale.
 - On Wayland, somebody has to allow it on that computer's own screen, once. In GNOME, turn on "Allow Remote
   Interaction", choose the screens, then Share. While it is open, GNOME shows its own small sharing icon.
   X11 has neither.
@@ -60,8 +63,12 @@ The computers have to be on the same network, or both on Tailscale (use "Connect
 
 ## How it is protected
 
-- The two computers talk directly, encrypted with the Noise protocol. The server never gets the screen, the
-  keyboard or files.
+- The two computers talk directly, encrypted with the Noise protocol. Where no direct way exists, the server
+  passes on what it cannot read.
+- To find a direct way from another network, both ask Cloudflare or Google (STUN) for their own internet
+  address and tell each other through the server, encrypted with the account's secret. Those two see an
+  address asking, and nothing else. Only devices of the account can ask for this, and what connects then has
+  to prove itself like on the local network.
 - An account is a random secret that only its devices know. The device list is encrypted with it, and each
   connection uses a key made from the two devices' own keys on that list (X25519). The server keeps the
   secret only sealed with a key made from the password (Argon2id, on your computer). So whoever runs or
@@ -74,7 +81,7 @@ The computers have to be on the same network, or both on Tailscale (use "Connect
   this computer's page. At any other time nobody can make a PIN appear.
 - That pairing uses a PIN that works once (SPAKE2, so listening in does not help to guess it). Afterwards both
   computers can open each other, with full control, until they are removed on the page.
-- Only the local network and Tailscale addresses are answered.
+- Nobody else gets an answer: outside of that, only the local network and Tailscale addresses do.
 - The web page talks to the program through `127.0.0.1`, which answers that page only.
 - Updates come from the site and are installed only with a valid signature, and only when they are newer.
   A version that does not start is undone.

@@ -109,10 +109,95 @@ pub trait Machine: Send + Sync + 'static {
 
 struct Acks {
     waiting: VecDeque<(u32, usize, Instant)>,
+    /// Only over the internet, see `Far`.
+    far: Option<Far>,
     /// Bytes per second the link has shown it can carry.
     rate: f64,
     /// Capture to shown on the viewer, in milliseconds.
     delay: Vec<f64>,
+}
+
+/// Over the internet a frame takes a while to arrive and be confirmed even when there is room for
+/// more. So several are on their way at once: as much as the link carries in the time that takes.
+struct Far {
+    /// Shortest time from sending to confirmation in this and the last stretch of time.
+    base: [f64; 2],
+    since: Instant,
+    /// Until then one frame at a time, to see how long the way takes when nothing waits on it.
+    alone: Instant,
+    /// Bytes confirmed so far, and when the last were.
+    done: usize,
+    at: Instant,
+    /// `done` and `at` when each waiting frame was sent, and whether the link was kept busy then.
+    marks: VecDeque<(u32, usize, Instant, bool)>,
+}
+
+impl Far {
+    fn new() -> Self {
+        Far { base: [f64::MAX; 2], since: Instant::now(), alone: Instant::now(), done: 0, at: Instant::now(), marks: VecDeque::new() }
+    }
+    fn round_trip(&self) -> f64 {
+        let b = self.base[0].min(self.base[1]);
+        if b == f64::MAX { 0.1 } else { b }
+    }
+}
+
+impl Acks {
+    fn on_the_way(&self) -> usize {
+        self.waiting.iter().map(|w| w.1).sum()
+    }
+    /// Whether the link has no room for another frame right now.
+    fn full(&self) -> bool {
+        match &self.far {
+            // Never more than two frames on their way: newer content replaces what is still waiting
+            // here, so a slow moment costs frames, not delay.
+            None => self.waiting.len() >= 2,
+            Some(f) if Instant::now() < f.alone => !self.waiting.is_empty(),
+            Some(f) => self.waiting.len() >= 2 && (self.on_the_way() as f64 > self.rate * (f.round_trip() + 0.02) || self.waiting.len() >= 40),
+        }
+    }
+    fn sent(&mut self, frame: u32, size: usize, now: Instant) {
+        let busy = self.on_the_way() + size;
+        self.waiting.push_back((frame, size, now));
+        if let Some(f) = &mut self.far {
+            if busy == size {
+                f.at = now;
+            }
+            f.marks.push_back((frame, f.done, f.at, busy as f64 > self.rate * f.round_trip() * 0.8));
+        }
+    }
+    fn confirmed(&mut self, frame: u32, size: usize, took: f64, now: Instant) {
+        let Some(f) = &mut self.far else { return };
+        if now - f.since > Duration::from_secs(20) {
+            f.alone = now + Duration::from_secs_f64((f.round_trip() * 3.0).min(0.5));
+            (f.base, f.since) = ([took, f.base[0]], now);
+        }
+        f.base[0] = f.base[0].min(took);
+        f.done += size;
+        while f.marks.front().is_some_and(|m| m.0 != frame) {
+            f.marks.pop_front();
+        }
+        if let Some((_, done, at, busy)) = f.marks.pop_front() {
+            // What arrived while this frame was on its way tells how much fits.
+            let seen = (f.done - done) as f64 / (now - at).as_secs_f64().max(f.round_trip()).max(0.001);
+            if seen > self.rate {
+                self.rate = self.rate * 0.5 + seen * 0.5;
+            } else if busy {
+                // Far too much at the start costs seconds, so that is corrected at once.
+                let new = if took > f.round_trip() * 2.0 + 0.1 { 0.4 } else { 0.1 };
+                self.rate = self.rate * (1.0 - new) + seen * new;
+            }
+            if busy && took > f.round_trip() + 0.05 {
+                // It piles up somewhere on the way: send less than arrives until that is gone.
+                self.rate = self.rate.min((self.rate * 0.95).max(seen * 0.8));
+            } else {
+                // Asks for a little more now and then, or it would never notice that there is room.
+                self.rate *= 1.004;
+            }
+            self.rate = self.rate.clamp(4e4, 100e6);
+        }
+        f.at = now;
+    }
 }
 
 pub struct Session {
@@ -151,6 +236,7 @@ pub const ALL: u8 = 255;
 static CURRENT: Mutex<Option<Arc<Session>>> = Mutex::new(None);
 /// Assumed link speed until measured, in bytes per second.
 pub static START_RATE: AtomicUsize = AtomicUsize::new(60_000_000);
+const START_RATE_FAR: f64 = 1.5e6;
 
 pub fn current() -> Option<Arc<Session>> {
     CURRENT.lock().unwrap().clone().filter(|s| s.live())
@@ -212,13 +298,15 @@ fn files(mut tx: net::Tx, mut rx: net::Rx, s: TcpStream, m: &dyn Machine) -> Res
 
 fn view(peer: &net::Peer, mut tx: net::Tx, mut rx: net::Rx, sock: TcpStream, m: &Arc<dyn Machine>) -> Result<()> {
     sock.set_read_timeout(Some(Duration::from_millis(2500)))?;
+    let far = sock.peer_addr().is_ok_and(crate::far::is_far);
+    let rate = if far { START_RATE_FAR } else { START_RATE.load(Relaxed) as f64 };
     let s = Arc::new(Session {
         name: peer.name.clone(),
         id: peer.id,
         stop: AtomicBool::new(false),
         out: Arc::default(),
         sock,
-        acks: Mutex::new(Acks { waiting: VecDeque::new(), rate: START_RATE.load(Relaxed) as f64, delay: vec![] }),
+        acks: Mutex::new(Acks { waiting: VecDeque::new(), far: far.then(Far::new), rate, delay: vec![] }),
         want: AtomicUsize::new(0),
         refresh: AtomicBool::new(false),
         audio: AtomicBool::new(false),
@@ -400,14 +488,21 @@ fn stream(s: &Session, m: &dyn Machine, before: &mut Vec<Screen>) -> Result<()> 
     hello.push(want as u8);
     let names: Vec<String> = names(&all).iter().zip(&all).map(|(n, s)| format!("{n}\t{} × {}", s.w, s.h)).collect();
     hello.extend_from_slice(names.join("\n").as_bytes());
-    s.acks.lock().unwrap().waiting.clear();
+    {
+        let mut a = s.acks.lock().unwrap();
+        a.waiting.clear();
+        if let Some(f) = &mut a.far {
+            f.marks.clear();
+        }
+    }
     s.out.video(to_viewer::HELLO, hello);
 
     let tiles = source.shot().cur.tiles();
     let cols = source.shot().cur.cols();
     let mut soft = vec![false; tiles]; // shown as JPEG, exact version still to come
     let mut sent_at = vec![Instant::now(); tiles];
-    let (mut frame, mut quality) = (0u32, 90u8);
+    let over_internet = s.acks.lock().unwrap().far.is_some();
+    let (mut frame, mut quality) = (0u32, if over_internet { 60u8 } else { 90 });
     let mut pointer = (false, i32::MIN, 0);
     let (mut unchecked, mut checked_at, mut looked_at) = (true, Instant::now(), Instant::now());
     let (mut stats_at, mut frames, mut bytes, mut soft_frames) = (Instant::now(), 0u32, 0usize, 0u32);
@@ -447,9 +542,9 @@ fn stream(s: &Session, m: &dyn Machine, before: &mut Vec<Screen>) -> Result<()> 
             s.out.urgent(to_viewer::POINTER, [&[p.0 as u8][..], &p.1.to_le_bytes(), &p.2.to_le_bytes()].concat());
         }
 
-        let (waiting, rate) = {
+        let (waiting, rate, full, far) = {
             let a = s.acks.lock().unwrap();
-            (a.waiting.len(), a.rate)
+            (a.waiting.len(), a.rate, a.full(), a.far.is_some())
         };
         if now - stats_at > Duration::from_secs(1) {
             let d = std::mem::take(&mut s.acks.lock().unwrap().delay);
@@ -460,22 +555,20 @@ fn stream(s: &Session, m: &dyn Machine, before: &mut Vec<Screen>) -> Result<()> 
             s.out.urgent(to_viewer::STATS, t.into_bytes());
             (stats_at, frames, bytes, soft_frames) = (now, 0, 0, 0);
         }
-        // Never more than two frames on their way: newer content replaces what is still waiting
-        // here, so a slow moment costs frames, not delay.
-        if waiting >= 2 {
+        if full {
             continue;
         }
         let changed: Vec<usize> = (0..tiles).filter(|&i| shot.changed[i]).collect();
-        // What the link carries in about one 60 Hz frame.
-        let budget = (rate * 0.014) as usize;
+        // What the link carries in about one 60 Hz frame, or one of 30 Hz over the internet.
+        let budget = (rate * if far { 0.03 } else { 0.014 }) as usize;
         let mut groups: Vec<Vec<u8>>;
         if !changed.is_empty() {
             let f = &shot.cur;
             let kinds: Vec<bool> = changed.par_iter().with_min_len(8).map(|&i| is_photo(f, i)).collect();
             let pick = |photo: bool| -> Vec<usize> { changed.iter().zip(&kinds).filter(|(_, k)| **k == photo).map(|(i, _)| *i).collect() };
             let (flat, photos) = (pick(false), pick(true));
-            groups = flat.par_chunks(8).map(|g| encode_exact(f, g)).collect();
-            let exact: Vec<Vec<u8>> = photos.par_chunks(8).map(|g| encode_exact(f, g)).collect();
+            groups = flat.par_chunks(8).map(|g| encode_exact(f, g, far)).collect();
+            let exact: Vec<Vec<u8>> = photos.par_chunks(8).map(|g| encode_exact(f, g, far)).collect();
             let total: usize = groups.iter().chain(&exact).map(Vec::len).sum();
             for &i in &changed {
                 soft[i] = false;
@@ -495,17 +588,23 @@ fn stream(s: &Session, m: &dyn Machine, before: &mut Vec<Screen>) -> Result<()> 
                 groups.extend(runs.par_iter().map(|&(a, n)| encode_jpeg(f, a, n, quality)).collect::<Result<Vec<_>>>()?);
                 soft_frames += 1;
                 let size: usize = groups.iter().map(Vec::len).sum();
-                quality = if size > budget * 2 { quality.saturating_sub(5).max(50) } else { (quality + 1).min(90) };
+                quality = if far && size > budget * 5 / 4 {
+                    quality.saturating_sub(if size > budget * 2 { 15 } else { 5 }).max(25)
+                } else if !far && size > budget * 2 {
+                    quality.saturating_sub(5).max(50)
+                } else {
+                    (quality + 1).min(90)
+                };
             }
             shot.changed.fill(false);
             unchecked = true;
-        } else if refining && waiting == 0 {
+        } else if refining && (waiting == 0 || far) {
             // Areas that stopped moving get their exact pixels, a frame's worth at a time.
             let still: Vec<usize> = (0..tiles).filter(|&i| soft[i] && now - sent_at[i] > Duration::from_millis(80)).take((budget / 9000).max(4)).collect();
             if still.is_empty() {
                 continue;
             }
-            groups = still.par_chunks(8).map(|g| encode_exact(&shot.cur, g)).collect();
+            groups = still.par_chunks(8).map(|g| encode_exact(&shot.cur, g, far)).collect();
             for i in still {
                 soft[i] = false;
             }
@@ -518,7 +617,7 @@ fn stream(s: &Session, m: &dyn Machine, before: &mut Vec<Screen>) -> Result<()> 
         }
         let size = groups.iter().map(Vec::len).sum();
         frame = frame.wrapping_add(1);
-        s.acks.lock().unwrap().waiting.push_back((frame, size, now));
+        s.acks.lock().unwrap().sent(frame, size, now);
         for g in groups {
             s.out.video(to_viewer::TILES, g);
         }
@@ -534,9 +633,14 @@ fn acknowledge(s: &Session, id: u32) {
     // Frames from before a screen change are no longer in the list.
     let Some(at) = a.waiting.iter().position(|w| w.0 == id) else { return };
     let (_, size, sent) = a.waiting[at];
-    a.waiting.drain(..=at);
+    // A viewer that was busy confirms only the newest of several.
+    let all: usize = a.waiting.drain(..=at).map(|w| w.1).sum();
     let took = sent.elapsed().as_secs_f64().max(0.0005);
     a.delay.push(took * 1000.0);
+    if a.far.is_some() {
+        a.confirmed(id, all, took, Instant::now());
+        return;
+    }
     // Small frames say little about capacity.
     if size > 100_000 {
         a.rate = (a.rate * 0.7 + size as f64 / took * 0.3).clamp(2e6, 500e6);

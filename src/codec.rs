@@ -43,6 +43,8 @@ pub struct Rect {
 
 const EXACT: u8 = 0;
 const JPEG: u8 = 1;
+/// As exact as `EXACT`, but smaller and slower to make: for connections over the internet.
+const SMALL: u8 = 2;
 
 const SOLID: u8 = 0;
 const PALETTE: u8 = 1;
@@ -138,12 +140,18 @@ fn put_tile(f: &Frame, i: usize, idx: &mut Vec<u8>, out: &mut Vec<u8>) {
     }
 }
 
-/// Encodes tiles exactly.
-pub fn encode_exact(f: &Frame, tiles: &[usize]) -> Vec<u8> {
+/// Encodes tiles exactly; `small` spends more time to send less.
+pub fn encode_exact(f: &Frame, tiles: &[usize], small: bool) -> Vec<u8> {
     let mut raw = Vec::with_capacity(tiles.len() * 4096);
     let mut idx = Vec::with_capacity(TILE * TILE);
     for &t in tiles {
         put_tile(f, t, &mut idx, &mut raw);
+    }
+    if small {
+        let mut out = vec![SMALL];
+        out.extend_from_slice(&(raw.len() as u32).to_le_bytes());
+        out.extend(zstd::bulk::compress(&raw, 3).expect("memory"));
+        return out;
     }
     let mut out = vec![0; 5 + lz4_flex::block::get_maximum_output_size(raw.len())];
     out[0] = EXACT;
@@ -217,10 +225,10 @@ fn rgb(b: &[u8]) -> u32 {
 pub fn decode(group: &[u8], c: Canvas) -> Result<Vec<Rect>> {
     let mut d = group;
     match take(&mut d, 1)?[0] {
-        EXACT => {
+        kind @ (EXACT | SMALL) => {
             let n = u32::from_le_bytes(take(&mut d, 4)?.try_into()?) as usize;
             ensure!(n <= 64 << 20, "tile group too large");
-            let raw = lz4_flex::block::decompress(d, n)?;
+            let raw = if kind == SMALL { zstd::bulk::decompress(d, n)? } else { lz4_flex::block::decompress(d, n)? };
             let mut d = &raw[..];
             let mut rects = Vec::new();
             while !d.is_empty() {
@@ -330,10 +338,13 @@ mod tests {
                 let all: Vec<_> = (0..f.tiles()).collect();
                 let mut out = Frame::new(w, h);
                 let c = Canvas::new(&mut out);
-                for g in all.chunks(16) {
-                    assert_eq!(decode(&encode_exact(&f, g), c).unwrap().len(), g.len());
+                for small in [false, true] {
+                    c.row(Rect { x: 0, y: 0, w, h: 1 }, 0).fill(1);
+                    for g in all.chunks(16) {
+                        assert_eq!(decode(&encode_exact(&f, g, small), c).unwrap().len(), g.len());
+                    }
+                    assert!(out.px == f.px, "scene {kind} at {w}x{h}");
                 }
-                assert!(out.px == f.px, "scene {kind} at {w}x{h}");
             }
         }
     }
@@ -355,7 +366,7 @@ mod tests {
         let f = scene(5, 640, 400);
         let mut out = Frame::new(f.w, f.h);
         let c = Canvas::new(&mut out);
-        let good = [encode_exact(&f, &[0, 1, 2]), encode_exact(&scene(2, 640, 400), &[3, 4]), encode_jpeg(&f, 0, 3, 80).unwrap()];
+        let good = [encode_exact(&f, &[0, 1, 2], false), encode_exact(&scene(2, 640, 400), &[3, 4], false), encode_exact(&f, &[0, 1], true), encode_jpeg(&f, 0, 3, 80).unwrap()];
         let mut s = 7u32;
         for g in &good {
             for _ in 0..500 {

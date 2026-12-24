@@ -380,6 +380,24 @@ pub fn delete() -> Result<()> {
     put(None)
 }
 
+// ---------------------------------------------------------------- between the devices
+
+/// What the server wants to see for joining two connections: its address, the account, this device, its token.
+pub fn pass() -> Result<(String, String, String, String)> {
+    let (a, user, me) = signed_in()?;
+    Ok((site(), user, me, a.token))
+}
+
+/// Sends a short message to a device that is on. The server passes it on but cannot read it.
+pub fn tell(to: &Id, text: &str) -> Result<()> {
+    let (a, user, me) = signed_in()?;
+    let to = net::hex(to);
+    let sealed = seal(&a.key("message"), &format!("message {me} {to}"), text.as_bytes())?;
+    let r = ask("send", &[("user", &user), ("device", &me), ("token", &a.token), ("to", &to), ("text", &sealed)], NOW)?;
+    ensure!(r.status != 409, "it is not online");
+    r.ok().map(drop)
+}
+
 // ---------------------------------------------------------------- staying in touch
 
 /// Tells the others where this computer is and hears about them. Returns the mark to wait from.
@@ -428,6 +446,13 @@ fn touch(state: &str, mark: u64, hold: Duration) -> Result<u64> {
     for (id, place) in places.iter().filter(|p| p.0 != me) {
         if let Some(p) = net::devices().into_iter().find(|p| p.id == *id) {
             let _ = crate::client::learn(&p, place.split(','));
+        }
+    }
+    for l in r.text.lines().filter_map(|l| l.strip_prefix("message ")) {
+        let Some((from, sealed)) = l.split_once(' ') else { continue };
+        let text = unseal(&a.key("message"), &format!("message {from} {}", net::hex(&me)), sealed).ok().and_then(|t| String::from_utf8(t).ok());
+        if let (Some(id), Some(text)) = (net::unhex(from), text) {
+            crate::far::heard(id, text);
         }
     }
     Ok(r.get("mark").parse().unwrap_or(0))

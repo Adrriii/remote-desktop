@@ -310,9 +310,11 @@ pub fn demo_host(busy: bool) -> Result<()> {
 pub fn probe(address: &str) -> Result<()> {
     use crate::client::Client;
     use crate::net::{both, to_host};
-    let c = Client::new(None, Box::new(|| {}));
-    let (v, a) = (c.clone(), address.to_owned());
-    std::thread::spawn(move || v.run(Some(a)));
+    // A device of the account by its id, or any by its address.
+    let id = net::unhex(address);
+    let c = Client::new(id, Box::new(|| {}));
+    let (v, a) = (c.clone(), id.is_none().then(|| address.to_owned()));
+    std::thread::spawn(move || v.run(a));
     let w = c.clone();
     std::thread::spawn(move || {
         let mut told = String::new();

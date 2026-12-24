@@ -1,5 +1,5 @@
 //! Viewer logic without any window: finds the other computer, pairs, stays connected, decodes the picture.
-use crate::account;
+use crate::{account, agent, far};
 use crate::codec::{Canvas, Frame, Rect, decode};
 use crate::net::{self, Dialed, Inbox, Outbox, both, to_host, to_viewer};
 use crate::stream::ALL;
@@ -202,26 +202,44 @@ impl Client {
     fn once(self: &Arc<Self>, wrong: &mut Option<String>) -> Result<bool> {
         let typed = self.address.lock().unwrap().clone();
         let mut unknown = None;
-        for (peer, addr) in candidates(&self.peers(), typed.as_deref()) {
-            match net::connect(addr, net::VIEW, &peer.key) {
-                Ok(Dialed::Up(tx, rx, s)) => {
-                    remember(&peer, addr)?;
-                    self.view.lock().unwrap().host = peer.name.clone();
-                    self.session(tx, rx, s, &peer)?;
-                    return Ok(true);
+        let mut unsure = None;
+        let near = candidates(&self.peers(), typed.as_deref()).into_iter().map(|(p, a)| (p, a, None)).collect();
+        // If it is not here, over the internet. What answers here may also be another computer that
+        // happens to have the same address on this network.
+        for tries in [Some(near), None] {
+            let tries: Vec<_> = match tries {
+                Some(near) => near,
+                None if typed.is_none() && unknown.is_none() => self.far_away(),
+                None => vec![],
+            };
+            for (peer, addr, way) in tries {
+                match net::connect(addr, net::VIEW, &peer.key) {
+                    Ok(Dialed::Up(tx, rx, s)) => {
+                        match way {
+                            None => remember(&peer, addr)?,
+                            Some(true) => self.note("The networks in between allow no direct connection, so this one goes through the server and may be slower.".into()),
+                            Some(false) => {}
+                        }
+                        self.view.lock().unwrap().host = peer.name.clone();
+                        self.session(tx, rx, s, &peer)?;
+                        return Ok(true);
+                    }
+                    // Both are on the account's list, but that computer has not heard of it yet.
+                    Ok(Dialed::NotPaired) if typed.is_none() && account::is_member(&peer.id) => {
+                        unsure = Some(peer.name);
+                    }
+                    Ok(Dialed::NotPaired) => {
+                        unknown = Some(addr);
+                        break;
+                    }
+                    Err(e) => eprintln!("{addr}: {e:#}"),
                 }
-                // Both are on the account's list, but that computer has not heard of it yet.
-                Ok(Dialed::NotPaired) if typed.is_none() && account::is_member(&peer.id) => {
-                    self.show(Stage::Refused(format!("{} does not know yet that this computer is in your account. It has to be online for that. Trying again in a moment.", peer.name)));
-                    std::thread::sleep(Duration::from_secs(1));
-                    return Ok(true);
-                }
-                Ok(Dialed::NotPaired) => {
-                    unknown = Some(addr);
-                    break;
-                }
-                Err(e) => eprintln!("{addr}: {e:#}"),
             }
+        }
+        if let Some(name) = unsure {
+            self.show(Stage::Refused(format!("{name} does not know yet that this computer is in your account. It has to be online for that. Trying again in a moment.")));
+            std::thread::sleep(Duration::from_secs(1));
+            return Ok(true);
         }
         // A PC that forgot this computer pairs again; without any pairing the first PC found does.
         let addr = match (unknown, &typed) {
@@ -251,6 +269,20 @@ impl Client {
         };
         self.pair(addr, wrong)?;
         Ok(true)
+    }
+
+    /// The way to the computer to open if it is on another network, and whether that goes through
+    /// the server.
+    fn far_away(&self) -> Vec<(net::Peer, SocketAddr, Option<bool>)> {
+        let Some(p) = self.peers().into_iter().next().filter(|p| account::is_member(&p.id)) else { return vec![] };
+        match agent::way(&p.id) {
+            Ok((port, relayed)) => vec![(p, SocketAddr::from(([127, 0, 0, 1], port)), Some(relayed))],
+            Err(e) => {
+                eprintln!("{}: {e:#}", p.name);
+                std::thread::sleep(Duration::from_secs(1));
+                vec![]
+            }
+        }
     }
 
     fn pair(&self, addr: SocketAddr, wrong: &mut Option<String>) -> Result<()> {
@@ -516,6 +548,9 @@ fn candidates(peers: &[net::Peer], typed: Option<&str>) -> Vec<(net::Peer, Socke
         v.extend(others);
         return v.into_iter().map(|p| (p, a)).collect();
     }
+    if far::only_far() {
+        return vec![];
+    }
     let found = net::discover(Duration::from_millis(250)).unwrap_or_default();
     let mut v: Vec<(net::Peer, SocketAddr)> = Vec::new();
     for p in peers {
@@ -530,7 +565,9 @@ fn candidates(peers: &[net::Peer], typed: Option<&str>) -> Vec<(net::Peer, Socke
             }
         }
     }
-    v
+    // Asked all at once, as those that do not answer take their time.
+    let up: Vec<bool> = v.par_iter().map(|(_, a)| TcpStream::connect_timeout(a, Duration::from_millis(900)).is_ok()).collect();
+    v.into_iter().zip(up).filter(|(_, up)| *up).map(|(c, _)| c).collect()
 }
 
 /// Puts the other computer used last, and the address that worked, first.
@@ -567,9 +604,17 @@ pub fn send_files(paths: &[String]) -> Result<()> {
     let r = (|| {
         ensure!(!paths.is_empty(), "Name at least one file.");
         ensure!(!net::devices().is_empty(), "Open a device from the page first.");
-        let link = candidates(&net::devices(), None).into_iter().find_map(|(p, a)| match net::connect(a, net::FILES, &p.key) {
+        let dial = |(p, a): (net::Peer, SocketAddr)| match net::connect(a, net::FILES, &p.key) {
             Ok(Dialed::Up(tx, rx, s)) => Some((p, tx, rx, s)),
             _ => None,
+        };
+        // To the device opened last, wherever it is; the others are only for when that is off.
+        let all = net::devices();
+        let link = all.iter().find_map(|p| {
+            candidates(std::slice::from_ref(p), None).into_iter().find_map(dial).or_else(|| {
+                let (port, _) = agent::way(&p.id).ok()?;
+                dial((p.clone(), SocketAddr::from(([127, 0, 0, 1], port))))
+            })
         });
         let (peer, mut tx, mut rx, sock) = link.context("None of your devices could be reached.")?;
         sock.set_read_timeout(Some(Duration::from_secs(60)))?;

@@ -3,6 +3,9 @@
 //! password, and data encrypted on the devices with a key that never comes here. So whoever runs or
 //! steals this can neither read a device list nor add a device to one.
 //!
+//! It also passes messages between an account's devices, so that they can find a direct way to each
+//! other, and joins two connections (`GET /api/relay`) when there is none. Both are encrypted too.
+//!
 //! Plain HTTP on 127.0.0.1, for a web server in front that does HTTPS and sets X-Forwarded-For.
 //! Requests are `POST /api/<verb>` with one `key value` pair per line, and so are the answers.
 use anyhow::{Context, Result, ensure};
@@ -19,6 +22,16 @@ use std::time::{Duration, Instant};
 const MAX_BODY: usize = 300_000;
 const MAX_LIST: usize = 128_000; // hex digits
 const MAX_STATE: usize = 4_000;
+const MAX_MESSAGE: usize = 8_000;
+/// Messages waiting for one device.
+const MAX_WAITING: usize = 32;
+/// Connections joined here at the same time, and how fast one, and all together, may be in bytes per
+/// second. Anybody can make an account, and they must not fill this server's own connection.
+const MAX_RELAYS: usize = 40;
+const MAX_RELAYS_EACH: usize = 4;
+const RELAY_RATE: f64 = 5e6;
+const RELAY_RATE_ALL: f64 = 10e6;
+static JOINED: AtomicUsize = AtomicUsize::new(0);
 const MAX_DEVICES: usize = 64;
 const MAX_ACCOUNTS: usize = 20_000;
 const MAX_CONNECTIONS: usize = 800;
@@ -63,6 +76,8 @@ struct Device {
     seen: Option<Instant>,
     /// Requests waiting for news right now.
     waiting: u32,
+    /// From which device, and what.
+    inbox: Vec<(String, String)>,
 }
 
 impl Device {
@@ -161,6 +176,7 @@ struct Accounts {
     all: Mutex<HashMap<String, Account>>,
     changed: Condvar,
     limits: Mutex<Limits>,
+    relays: Mutex<Relays>,
 }
 
 fn write_file(path: &Path, text: &str) -> Result<()> {
@@ -197,7 +213,7 @@ impl Accounts {
             all.insert(user, a);
         }
         println!("{} accounts", all.len());
-        Ok(Accounts { dir: dir.into(), all: Mutex::new(all), changed: Condvar::new(), limits: Mutex::default() })
+        Ok(Accounts { dir: dir.into(), all: Mutex::new(all), changed: Condvar::new(), limits: Mutex::default(), relays: Mutex::default() })
     }
 
     fn file(&self, user: &str) -> PathBuf {
@@ -226,7 +242,8 @@ impl Accounts {
             && (auth.is_empty() || is_hex(auth, 64))
             && is_blob(list, MAX_LIST)
             && is_blob(sealed, 400)
-            && is_blob(get("state"), MAX_STATE);
+            && is_blob(get("state"), MAX_STATE)
+            && is_blob(get("text"), MAX_MESSAGE);
         if !ok {
             return Ok(say(400, "request"));
         }
@@ -293,7 +310,7 @@ impl Accounts {
                 self.change(&mut all, user, a)?;
                 Ok((200, format!("token {token}\nversion {version}\n")))
             }
-            "wait" | "publish" | "password" | "delete" => self.member(verb, f, user, device, version),
+            "wait" | "send" | "publish" | "password" | "delete" => self.member(verb, f, user, device, version),
             _ => Ok(say(404, "request")),
         }
     }
@@ -313,6 +330,10 @@ impl Accounts {
             "wait" => {
                 drop(all);
                 Ok(self.wait(user, device, get("state"), version, get("mark").parse().unwrap_or(0), Duration::from_secs(get("hold").parse().unwrap_or(0).min(MAX_HOLD))))
+            }
+            "send" => {
+                drop(all);
+                Ok(self.send(user, device, get("to"), get("text")))
             }
             "publish" => {
                 let (list, remove) = (get("list"), get("remove"));
@@ -346,6 +367,18 @@ impl Accounts {
         }
     }
 
+    fn send(&self, user: &str, from: &str, to: &str, text: &str) -> Answer {
+        let mut all = self.all.lock().unwrap();
+        // Only for those who are there to read it: what it says is outdated within seconds.
+        let Some(d) = all.get_mut(user).and_then(|a| a.devices.get_mut(to)).filter(|d| d.is_on()) else { return say(409, "off") };
+        if d.inbox.len() >= MAX_WAITING {
+            return say(429, "slow");
+        }
+        d.inbox.push((from.into(), text.into()));
+        self.changed.notify_all();
+        (200, String::new())
+    }
+
     /// Answers at once when there is news since `mark`, else when some comes or the time is up.
     fn wait(&self, user: &str, device: &str, state: &str, have: u64, mark: u64, hold: Duration) -> Answer {
         let end = Instant::now() + hold;
@@ -367,7 +400,7 @@ impl Accounts {
         loop {
             let left = end.saturating_duration_since(Instant::now());
             match all.get(user) {
-                Some(a) if a.devices.contains_key(device) && a.mark == mark && !left.is_zero() => {}
+                Some(a) if a.devices.get(device).is_some_and(|d| d.inbox.is_empty()) && a.mark == mark && !left.is_zero() => {}
                 _ => break,
             }
             all = self.changed.wait_timeout(all, left).unwrap().0;
@@ -375,7 +408,8 @@ impl Accounts {
         let Some(a) = all.get_mut(user) else { return say(410, "deleted") };
         let Some(d) = a.devices.get_mut(device) else { return say(401, "removed") };
         (d.waiting, d.seen) = (d.waiting.saturating_sub(1), Some(Instant::now()));
-        (200, a.news(have))
+        let messages: String = std::mem::take(&mut d.inbox).iter().map(|(from, text)| format!("message {from} {text}\n")).collect();
+        (200, a.news(have) + &messages)
     }
 
     /// Tells the others about devices that stopped asking.
@@ -396,8 +430,90 @@ impl Accounts {
                 }
             }
             on = now;
+            drop(all);
+            self.relays.lock().unwrap().waiting.retain(|_, (_, since)| since.elapsed() < Duration::from_secs(20));
         }
     }
+}
+
+// ---------------------------------------------------------------- joining two connections
+
+#[derive(Default)]
+struct Relays {
+    /// The first of two, by account and number.
+    waiting: HashMap<String, (TcpStream, Instant)>,
+    /// By account.
+    open: HashMap<String, usize>,
+}
+
+fn carry(mut from: TcpStream, mut to: TcpStream) {
+    // When what was sent so far is paid for.
+    let (mut buf, mut paid) = (vec![0; 64 << 10], Instant::now());
+    while let Ok(n) = from.read(&mut buf) {
+        if n == 0 || to.write_all(&buf[..n]).is_err() {
+            break;
+        }
+        let rate = RELAY_RATE.min(RELAY_RATE_ALL / JOINED.load(Relaxed).max(1) as f64);
+        let now = Instant::now();
+        paid = paid.max(now) + Duration::from_secs_f64(n as f64 / rate);
+        // Short bursts pass at once.
+        std::thread::sleep((paid - now).saturating_sub(Duration::from_millis(60)));
+    }
+    let _ = from.shutdown(std::net::Shutdown::Both);
+    let _ = to.shutdown(std::net::Shutdown::Both);
+}
+
+/// The first one waits for the second one with the same number; then what either sends the other gets.
+fn relay(mut s: TcpStream, f: &Fields, accounts: &Accounts) -> Result<()> {
+    let get = |k: &str| f.get(k).map(String::as_str).unwrap_or("");
+    let (user, number) = (get("user"), get("number"));
+    let known = accounts.all.lock().unwrap().get(user).and_then(|a| a.devices.get(get("device"))).is_some_and(|d| same(&d.token, &hash(get("token"))));
+    if !known || !is_hex(number, 32) {
+        s.write_all(b"HTTP/1.1 401 No\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")?;
+        return Ok(());
+    }
+    let key = format!("{user} {number}");
+    let other = {
+        let mut r = accounts.relays.lock().unwrap();
+        match r.waiting.remove(&key) {
+            None => {
+                if r.waiting.len() < 200 {
+                    r.waiting.insert(key, (s, Instant::now()));
+                }
+                return Ok(());
+            }
+            Some((other, _)) => {
+                if r.open.values().sum::<usize>() >= MAX_RELAYS || r.open.get(user).is_some_and(|n| *n >= MAX_RELAYS_EACH) {
+                    return Ok(());
+                }
+                *r.open.entry(user.into()).or_default() += 1;
+                other
+            }
+        }
+    };
+    JOINED.fetch_add(1, Relaxed);
+    let r = (|| {
+        let mut other = other;
+        for s in [&mut s, &mut other] {
+            s.set_read_timeout(Some(Duration::from_secs(30)))?;
+            s.set_nodelay(true)?;
+            s.write_all(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n")?;
+        }
+        let (a, b) = (s.try_clone()?, other.try_clone()?);
+        let back = std::thread::Builder::new().stack_size(256 << 10).spawn(move || carry(b, a))?;
+        carry(s, other);
+        let _ = back.join();
+        Ok(())
+    })();
+    JOINED.fetch_sub(1, Relaxed);
+    let mut r2 = accounts.relays.lock().unwrap();
+    if let Some(n) = r2.open.get_mut(user) {
+        *n -= 1;
+        if *n == 0 {
+            r2.open.remove(user);
+        }
+    }
+    r
 }
 
 // ---------------------------------------------------------------- HTTP
@@ -429,6 +545,10 @@ fn read_request(s: &mut TcpStream) -> Result<Request, Answer> {
     let first = lines.next().unwrap_or("");
     let headers: Vec<(String, &str)> = lines.filter_map(|l| l.split_once(':')).map(|(k, v)| (k.to_ascii_lowercase(), v.trim())).collect();
     let header = |k: &str| headers.iter().rfind(|h| h.0 == k).map(|h| h.1);
+    if first.starts_with("GET /api/relay ") && header("origin").is_none() {
+        let fields = ["user", "device", "token", "number"].iter().map(|k| (k.to_string(), header(&format!("x-{k}")).unwrap_or("").into())).collect();
+        return Ok(Request { verb: "relay".into(), fields, from: String::new() });
+    }
     // Only the program asks here. A browser always says which page a POST comes from.
     let verb = first.strip_prefix("POST /api/").and_then(|r| r.split(' ').next());
     let (Some(verb), None) = (verb, header("origin")) else { return Err(say(404, "request")) };
@@ -463,6 +583,7 @@ fn handle(mut s: TcpStream, accounts: &Accounts) -> Result<()> {
     s.set_read_timeout(Some(Duration::from_secs(10)))?;
     s.set_write_timeout(Some(Duration::from_secs(10)))?;
     let (status, body) = match read_request(&mut s) {
+        Ok(r) if r.verb == "relay" => return relay(s, &r.fields, accounts),
         Ok(r) => accounts.answer(&r.verb, &r.fields, &r.from).unwrap_or_else(|e| {
             eprintln!("{}: {e:#}", r.verb);
             say(500, "server")
@@ -549,6 +670,13 @@ mod tests {
         // What was written is what is read again.
         let again = Accounts::open(&dir).unwrap();
         assert_eq!(again.all.lock().unwrap()[&user].text().lines().count(), 6);
+
+        // A message goes to the device it is for, once, and only while that is there.
+        assert_eq!(ask("send", &[("device", &two), ("token", &t2), ("to", &one), ("text", "abcd")]).0, 200);
+        assert_eq!(ask("send", &[("device", &one), ("token", &t1), ("to", &"9".repeat(32)), ("text", "abcd")]).0, 409);
+        assert_eq!(value(&ask("wait", &[("device", &two), ("token", &t2), ("version", "2")]), "message"), "");
+        assert_eq!(value(&ask("wait", &[("device", &one), ("token", &t1), ("version", "2"), ("state", "ff")]), "message"), format!("{two} abcd"));
+        assert_eq!(value(&ask("wait", &[("device", &one), ("token", &t1), ("version", "2"), ("state", "ff")]), "message"), "");
 
         // A removed device is out at once, also one that is waiting.
         let mark = value(&ask("wait", &[("device", &two), ("token", &t2), ("version", "2")]), "mark").to_owned();
