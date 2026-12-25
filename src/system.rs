@@ -183,7 +183,7 @@ fn serve(mut f: UnixStream, uid: u32, desk: &Desk) -> Result<()> {
                 desk.wake();
                 continue;
             }
-            // No saving power on this Wi-Fi card, for as long as this stays open.
+            // No saving power on this Wi-Fi card, and quick to be back, for as long as this stays open.
             b'L' => match &calm {
                 Some(c) => c.again(),
                 None => Calm::new(&String::from_utf8_lossy(rest)).map(|c| calm = Some(c)),
@@ -226,21 +226,60 @@ fn serve(mut f: UnixStream, uid: u32, desk: &Desk) -> Result<()> {
     r
 }
 
-/// The cards that should not save power for now, how often that is wanted, and whether they did before.
-static CALM: Mutex<Vec<(String, usize, bool)>> = Mutex::new(vec![]);
+/// A Wi-Fi card that is set up for as short gaps as possible, and how it was before.
+#[derive(Clone, PartialEq, Debug)]
+struct Card {
+    name: String,
+    /// How often that is wanted right now.
+    users: usize,
+    saved_power: bool,
+    /// Milliseconds until it asks again where a computer of the network is.
+    asks_every: Option<u32>,
+}
+static CALM: Mutex<Vec<Card>> = Mutex::new(vec![]);
 
-/// Keeps one from saving power for as long as somebody looks at a screen through it.
+impl Card {
+    fn write(&self) -> String {
+        format!("{} {} {}\n", self.name, self.saved_power as u8, self.asks_every.map_or("-".into(), |n| n.to_string()))
+    }
+    /// 0.5.1 wrote only the name.
+    fn read(line: &str) -> Option<Self> {
+        let mut p = line.split(' ');
+        let name = p.next().filter(|n| !n.is_empty())?.to_owned();
+        Some(Card { name, users: 0, saved_power: p.next() != Some("0"), asks_every: p.next().and_then(|n| n.parse().ok()) })
+    }
+    fn set_back(&self) {
+        let Some(i) = wifi::index(&self.name) else { return };
+        if self.saved_power {
+            if let Err(e) = wifi::save_power(i, true) {
+                log(&format!("{}: {e:#}", self.name));
+            }
+        }
+        if let Some(n) = self.asks_every {
+            let _ = std::fs::write(asks_every(&self.name), n.to_string());
+        }
+    }
+}
+
+/// Whoever leaves a Wi-Fi network forgets where the others are, and asks once it is back. When that is
+/// lost, nothing gets through until it asks again, which is only after a second.
+const ASK_EVERY: u32 = 100;
+fn asks_every(card: &str) -> PathBuf {
+    Path::new("/proc/sys/net/ipv4/neigh").join(card).join("retrans_time_ms")
+}
+
+/// Keeps a card from saving power, and quick to be back, for as long as somebody looks at a screen through it.
 struct Calm(String);
 
 impl Calm {
     fn new(name: &str) -> Result<Self> {
         let i = wifi::index(name).context("no Wi-Fi card")?;
         let mut all = CALM.lock().unwrap();
-        match all.iter_mut().find(|c| c.0 == name) {
-            Some(c) => c.1 += 1,
+        match all.iter_mut().find(|c| c.name == name) {
+            Some(c) => c.users += 1,
             None => {
-                let saved = wifi::power_saving(i)?;
-                all.push((name.into(), 1, saved));
+                let asks_every = std::fs::read_to_string(asks_every(name)).ok().and_then(|t| t.trim().parse().ok());
+                all.push(Card { name: name.into(), users: 1, saved_power: wifi::power_saving(i).unwrap_or(false), asks_every });
                 keep_calm_list(&all);
             }
         }
@@ -252,37 +291,36 @@ impl Calm {
     /// The system sets it anew when it joins a network.
     fn again(&self) -> Result<()> {
         let i = wifi::index(&self.0).context("no Wi-Fi card")?;
-        if wifi::power_saving(i)? { wifi::save_power(i, false) } else { Ok(()) }
+        let file = asks_every(&self.0);
+        if std::fs::read_to_string(&file).is_ok_and(|t| t.trim().parse().is_ok_and(|n: u32| n > ASK_EVERY)) {
+            let _ = std::fs::write(file, ASK_EVERY.to_string());
+        }
+        if wifi::power_saving(i).unwrap_or(false) { wifi::save_power(i, false) } else { Ok(()) }
     }
 }
 
 impl Drop for Calm {
     fn drop(&mut self) {
         let mut all = CALM.lock().unwrap();
-        let Some(at) = all.iter().position(|c| c.0 == self.0) else { return };
-        all[at].1 -= 1;
-        if all[at].1 == 0 {
-            let (name, _, saved) = all.remove(at);
-            if let Some(i) = wifi::index(&name).filter(|_| saved) {
-                if let Err(e) = wifi::save_power(i, true) {
-                    log(&format!("{name}: {e:#}"));
-                }
-            }
+        let Some(at) = all.iter().position(|c| c.name == self.0) else { return };
+        all[at].users -= 1;
+        if all[at].users == 0 {
+            all.remove(at).set_back();
             keep_calm_list(&all);
         }
     }
 }
 
 /// In case this ends without undoing it.
-fn keep_calm_list(all: &[(String, usize, bool)]) {
+fn keep_calm_list(all: &[Card]) {
     let file = Path::new(HOME).join("wifi");
-    let text: String = all.iter().filter(|c| c.2).map(|c| format!("{}\n", c.0)).collect();
+    let text: String = all.iter().map(Card::write).collect();
     let _ = if text.is_empty() { std::fs::remove_file(file) } else { std::fs::write(file, text) };
 }
 fn calm_down_after_all() {
     let file = Path::new(HOME).join("wifi");
-    for i in std::fs::read_to_string(&file).unwrap_or_default().lines().filter_map(wifi::index) {
-        let _ = wifi::save_power(i, true);
+    for c in std::fs::read_to_string(&file).unwrap_or_default().lines().filter_map(Card::read) {
+        c.set_back();
     }
     let _ = std::fs::remove_file(file);
 }
@@ -454,7 +492,7 @@ pub fn replace(offer: &str, program: &Path) -> Result<()> {
     ask(&mut connect()?, &[b"U", &(offer.len() as u32).to_le_bytes()[..], offer.as_bytes(), &data].concat()).map(drop)
 }
 
-/// Asks the service to keep a Wi-Fi card from saving power until `held` is dropped. Without the service,
+/// Asks the service to keep a Wi-Fi card from saving power, and quick to be back, until `held` is dropped. Without the service,
 /// or with one from before 0.5.1, it stays as it is.
 pub fn keep_calm(card: &str, held: &mut Option<UnixStream>) {
     // Twice, as the service may have started again since the last time.
@@ -759,6 +797,15 @@ pub fn stand_by() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cards_are_set_back_after_a_restart() {
+        let c = Card { name: "wlan0".into(), users: 0, saved_power: false, asks_every: Some(1000) };
+        assert_eq!(Card::read(c.write().trim_end()), Some(c.clone()));
+        let c = Card { saved_power: true, asks_every: None, ..c };
+        assert_eq!(Card::read(c.write().trim_end()), Some(c.clone()));
+        assert_eq!((Card::read("wlan0"), Card::read("")), (Some(c), None));
+    }
 
     #[test]
     fn places_survive_the_way() {

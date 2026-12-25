@@ -364,9 +364,13 @@ impl Client {
     /// Watches over a connection on the same network. When it goes silent, new ones are tried right away
     /// and several times a second: what was lost in a gap is only sent again after ever longer waits, so
     /// a new one often gets through first. The old one stays until a new one does.
-    fn stand_by(&self, peer: &net::Peer, old: &net::Link, heard: &Mutex<Instant>, end: &Mutex<End>) {
+    ///
+    /// Wi-Fi that changes to another access point is back long before that silence is noticed, so then it
+    /// does not wait for it.
+    fn stand_by(&self, peer: &net::Peer, old: &net::Link, heard: &Mutex<Instant>, end: &Mutex<End>, out: &Outbox, wifi: &Watch) {
         let Ok(to) = old.peer_addr() else { return };
-        let quiet = || heard.lock().unwrap().elapsed();
+        let rejoined = || wifi.back().is_some_and(|at| at > *heard.lock().unwrap()) && !out.has_files();
+        let quiet = || heard.lock().unwrap().elapsed() >= QUIET || rejoined();
         let (tx, rx) = mpsc::channel();
         let mut tried: Option<Instant> = None;
         loop {
@@ -376,16 +380,16 @@ impl Client {
                 End::Lost(_) => true,
                 End::NotYet => false,
             };
-            if quiet() < QUIET {
+            if !quiet() {
                 if lost {
                     // It answered until the end, so this is not about the network.
                     return;
                 }
-                std::thread::sleep(Duration::from_millis(50));
+                std::thread::sleep(Duration::from_millis(20));
                 while rx.try_recv().is_ok() {}
                 continue;
             }
-            if tried.is_none_or(|t| t.elapsed() > Duration::from_millis(250)) {
+            if tried.is_none_or(|t| t.elapsed() > Duration::from_millis(if rejoined() { 100 } else { 250 })) {
                 tried = Some(Instant::now());
                 let tx = tx.clone();
                 std::thread::spawn(move || TcpStream::connect_timeout(&to, Duration::from_millis(1000)).map(|s| tx.send(s)));
@@ -393,7 +397,7 @@ impl Client {
             let Ok(s) = rx.recv_timeout(Duration::from_millis(50)) else { continue };
             // There is a way again. The old one may have found it too, and then nothing has to start over.
             std::thread::sleep(Duration::from_millis(80));
-            if quiet() < QUIET && !lost {
+            if !quiet() && !lost {
                 continue;
             }
             if let Ok(Dialed::Up(tx, rx, s)) = net::enter(s, net::VIEW, &peer.key) {
@@ -421,16 +425,17 @@ impl Client {
         };
         let end = Arc::new(Mutex::new(End::NotYet));
         let heard = rx.heard.clone();
-        let watch = (!far).then(|| {
-            let (me, peer, sock, heard, end) = (self.clone(), peer.clone(), sock.clone(), heard.clone(), end.clone());
-            std::thread::spawn(move || me.stand_by(&peer, &sock, &heard, &end))
-        });
         let wifi = {
             let mut w = self.wifi.lock().unwrap();
             let new = Watch::renewed(w.take(), sock.peer_addr().ok());
             *w = Some(new.clone());
             new
         };
+        let watch = (!far).then(|| {
+            let (me, peer, sock, heard, end) = (self.clone(), peer.clone(), sock.clone(), heard.clone(), end.clone());
+            let (out, wifi) = (out.clone(), wifi.clone());
+            std::thread::spawn(move || me.stand_by(&peer, &sock, &heard, &end, &out, &wifi))
+        });
         let last = self.ended.lock().unwrap().take();
         let last = last.map_or("first connection".into(), |(why, at)| format!("back after {} ms, had ended with: {why}", at.elapsed().as_millis()));
         out.urgent(both::HEALTH, format!("version {}, running for {} s, {last}", crate::update::VERSION, self.began.elapsed().as_secs()).into_bytes());
@@ -452,7 +457,7 @@ impl Client {
         }
         let _ = writer.join();
         let taken = self.spare.lock().unwrap().is_some();
-        let why = r.as_ref().err().map_or("closed".into(), |e| if taken { "silence, and a new one took over".into() } else { format!("{e:#}") });
+        let why = r.as_ref().err().map_or("closed".into(), |e| if taken { format!("silence for {} ms, and a new one took over", silent.as_millis()) } else { format!("{e:#}") });
         *self.ended.lock().unwrap() = Some((format!("{why}; {}{}", out.health.summary(), wifi.summary()), at));
         if taken { Ok(()) } else { r }
     }

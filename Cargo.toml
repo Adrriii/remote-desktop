@@ -1,6 +1,6 @@
 [package]
 name = "remote-desktop"
-version = "0.5.1"
+version = "0.5.2"
 edition = "2024"
 description = "Open and control your other computers, sharp and fast on your own network"
 repository = "https://github.com/Adrriii/remote-desktop"

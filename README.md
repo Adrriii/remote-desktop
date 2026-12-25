@@ -55,7 +55,8 @@ Waking needs a computer that listens for it while it sleeps ("wake on LAN", most
 and another computer of yours that is on in the same network.
 
 While connected over Wi-Fi, the program keeps the card from saving power, which delays and sometimes interrupts the
-picture, and sets it back afterwards. On Linux that takes the service ("Turn on").
+picture, and sets it back afterwards. When the card changes to another access point or band, the picture is back as
+soon as the card is. On Linux both take the service ("Turn on").
 
 Computers in the same account reach each other from any network, with nothing to set up on the router. The
 connection is direct wherever the networks allow it. Some company, hotel and mobile networks do not; it then

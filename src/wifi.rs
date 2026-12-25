@@ -48,6 +48,8 @@ struct Seen {
     notes: Vec<(Instant, String)>,
     /// Those handed out lately, and when.
     told: Vec<(Instant, (Instant, String))>,
+    /// When it last joined a network.
+    joined: Option<Instant>,
 }
 
 /// Looks after the Wi-Fi for as long as this is kept. Does nothing on a cable.
@@ -78,9 +80,15 @@ impl Watch {
         before.filter(|b| b.card.is_some() && b.card == new.card).unwrap_or(new)
     }
 
-    #[cfg_attr(windows, allow(dead_code))]
+    #[cfg(target_os = "linux")]
     fn note(&self, text: String) {
         self.seen.lock().unwrap().note(text);
+    }
+
+    /// When it last joined a network, once that can be used.
+    pub fn back(&self) -> Option<Instant> {
+        let at = self.seen.lock().unwrap().joined?;
+        self.card.as_ref()?.is_ready().then_some(at)
     }
 
     /// What happened since the last time.
@@ -95,7 +103,7 @@ impl Watch {
     /// The connection broke, so what was told last has probably not arrived, and is what matters most.
     pub fn tell_again(&self) {
         let mut s = self.seen.lock().unwrap();
-        let lately: Vec<_> = std::mem::take(&mut s.told).into_iter().filter(|t| t.0.elapsed() < Duration::from_secs(6)).map(|t| t.1).collect();
+        let lately: Vec<_> = std::mem::take(&mut s.told).into_iter().map(|t| t.1).filter(|n| n.0.elapsed() < Duration::from_secs(6)).collect();
         s.notes.splice(0..0, lately);
     }
 
@@ -116,6 +124,10 @@ impl Seen {
         if self.notes.len() < 20 {
             self.notes.push((Instant::now(), text));
         }
+    }
+    fn joins(&mut self, text: &str) {
+        self.joined = Some(Instant::now());
+        self.note(text.into());
     }
 }
 
@@ -208,6 +220,12 @@ mod os {
             on.then_some(st)
         }
 
+        /// Joined is not enough, as the keys come after that. What is sent before is lost, and the system
+        /// may take a second to try again.
+        pub fn is_ready(&self) -> bool {
+            std::fs::read_to_string(format!("/sys/class/net/{}/operstate", self.name)).is_ok_and(|s| s.trim() == "up")
+        }
+
         /// Only the service may do that, which undoes it once this connection to it is gone.
         pub fn keep_calm(&self, held: &mut Option<std::os::unix::net::UnixStream>) {
             crate::system::keep_calm(&self.name, held);
@@ -236,10 +254,10 @@ mod os {
                                 w.note(format!("looked for other networks for {} ms", t.elapsed().as_millis()));
                             }
                         }
-                        ROAM => w.note("went to another access point".into()),
+                        ROAM => w.seen.lock().unwrap().joins("went to another access point"),
                         DEAUTHENTICATE | DISASSOCIATE => w.note("left the access point".into()),
                         DISCONNECT => w.note("lost the network".into()),
-                        CONNECT => w.note("joined the network".into()),
+                        CONNECT => w.seen.lock().unwrap().joins("joined the network"),
                         CHANNEL => w.note("the access point changed its channel".into()),
                         _ => {}
                     }
@@ -444,6 +462,8 @@ mod os {
 #[cfg(windows)]
 mod os {
     use super::*;
+    use std::ffi::c_void;
+    use std::sync::atomic::{AtomicPtr, Ordering::SeqCst};
     use windows::Win32::Foundation::HANDLE;
     use windows::Win32::NetworkManagement::IpHelper::{ConvertInterfaceIndexToLuid, ConvertInterfaceLuidToGuid, GetBestInterface};
     use windows::Win32::NetworkManagement::WiFi::*;
@@ -453,6 +473,8 @@ mod os {
     pub struct Card {
         h: HANDLE,
         id: GUID,
+        /// What Windows tells the news to: a counted reference that is given back at the end.
+        told: AtomicPtr<Mutex<Seen>>,
     }
     // Windows allows its use from any thread.
     unsafe impl Send for Card {}
@@ -465,7 +487,15 @@ mod os {
     }
     impl Drop for Card {
         fn drop(&mut self) {
-            unsafe { WlanCloseHandle(self.h, None) };
+            unsafe {
+                // Waits until nothing is being told any more.
+                WlanRegisterNotification(self.h, WLAN_NOTIFICATION_SOURCE_NONE, false, None, None, None, None);
+                WlanCloseHandle(self.h, None);
+                let p = self.told.load(SeqCst);
+                if !p.is_null() {
+                    drop(Arc::from_raw(p));
+                }
+            }
         }
     }
 
@@ -485,7 +515,7 @@ mod os {
             // Fails where there is no Wi-Fi at all.
             (unsafe { WlanOpenHandle(2, None, &mut version, &mut h) } == 0).then_some(())?;
             // Something like Tailscale goes over whatever leads to the internet.
-            let mut card = Card { h, id: GUID::zeroed() };
+            let mut card = Card { h, id: GUID::zeroed(), told: AtomicPtr::default() };
             for to in [to, Ipv4Addr::new(192, 0, 2, 1)] {
                 card.id = id_towards(to)?;
                 if card.state().is_some() {
@@ -525,6 +555,11 @@ mod os {
             Some(s)
         }
 
+        /// Windows only says so once it is.
+        pub fn is_ready(&self) -> bool {
+            true
+        }
+
         /// As for a call: no looking around, and no pauses.
         pub fn keep_calm(&self, done: &mut Option<()>) {
             if done.replace(()).is_none() {
@@ -535,8 +570,55 @@ mod os {
         }
     }
 
-    /// Windows has no need for it, as it does not look around then.
-    pub fn listen(_: &Arc<Watch>) {}
+    /// On every card there is, connected or not: asked for and given back many times, and called.
+    #[cfg(test)]
+    pub fn try_news() {
+        for _ in 0..50 {
+            let (mut h, mut version) = (HANDLE::default(), 0);
+            if unsafe { WlanOpenHandle(2, None, &mut version, &mut h) } != 0 {
+                return println!("no Wi-Fi service");
+            }
+            let w = Arc::new(Watch { card: Some(Card { h, id: GUID::zeroed(), told: AtomicPtr::default() }), seen: Arc::default() });
+            listen(&w);
+            let mut d = L2_NOTIFICATION_DATA { NotificationSource: WLAN_NOTIFICATION_SOURCE_MSM, ..Default::default() };
+            let p = w.card.as_ref().unwrap().told.load(SeqCst);
+            for (code, n) in [(wlan_notification_msm_roaming_end, 1), (wlan_notification_msm_connected, 2), (WLAN_NOTIFICATION_MSM(1), 2)] {
+                d.NotificationCode = code.0 as u32;
+                unsafe { news(&mut d, p.cast()) };
+                assert_eq!(w.seen.lock().unwrap().notes.len(), n);
+            }
+            assert!(w.back().is_some());
+            let seen = w.seen.clone();
+            drop(w);
+            assert_eq!(Arc::strong_count(&seen), 1);
+        }
+    }
+
+    /// Tells when it joins a network. It does not look around meanwhile, so there is nothing else to tell.
+    pub fn listen(w: &Arc<Watch>) {
+        let Some(card) = &w.card else { return };
+        let p = Arc::into_raw(w.seen.clone()).cast_mut();
+        card.told.store(p, SeqCst);
+        unsafe { WlanRegisterNotification(card.h, WLAN_NOTIFICATION_SOURCE_MSM, true, Some(news), Some(p.cast_const().cast()), None, None) };
+    }
+
+    unsafe extern "system" fn news(what: *mut L2_NOTIFICATION_DATA, seen: *mut c_void) {
+        let (what, seen) = unsafe { (&*what, &*seen.cast::<Mutex<Seen>>()) };
+        if what.NotificationSource != WLAN_NOTIFICATION_SOURCE_MSM {
+            return;
+        }
+        let code = WLAN_NOTIFICATION_MSM(what.NotificationCode as i32);
+        let text = if code == wlan_notification_msm_connected {
+            "joined the network"
+        } else if code == wlan_notification_msm_roaming_end {
+            "went to another access point"
+        } else {
+            return;
+        };
+        if let Ok(mut s) = seen.lock() {
+            s.joins(text);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -552,6 +634,22 @@ mod tests {
         assert_eq!(change(&Some(b.clone()), &None).unwrap(), "disconnected, was 5955 MHz, -50 dBm, 1200 Mbit/s");
         assert!(change(&None, &Some(b)).unwrap().starts_with("connected"));
         assert_eq!(change(&None, &None), None);
+    }
+
+    #[test]
+    fn it_knows_when_it_is_back() {
+        let w = Watch { card: None, seen: Arc::default() };
+        assert!(w.back().is_none());
+        w.seen.lock().unwrap().joins("joined the network");
+        assert!(w.seen.lock().unwrap().joined.is_some());
+        assert_eq!((w.back(), w.notes().len()), (None, 1));
+    }
+
+    /// Windows tells about the card of this computer, if it has one, until it is let go of.
+    #[cfg(windows)]
+    #[test]
+    fn windows_tells_the_news_safely() {
+        os::try_news();
     }
 
     #[test]

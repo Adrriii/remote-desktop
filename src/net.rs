@@ -746,6 +746,10 @@ impl Outbox {
         }
         !q.closed
     }
+    /// Whether a file is on its way, which a new connection would cut off.
+    pub fn has_files(&self) -> bool {
+        !self.q.lock().unwrap().q[2].is_empty()
+    }
     pub fn close(&self) {
         self.q.lock().unwrap().closed = true;
         self.cv.notify_all();
